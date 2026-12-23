@@ -26,7 +26,7 @@ interface ThinLane { resumedFrom?: string; attempt: ThinAttempt | null; task: Th
 export type ThinOnceOutcome = { state: 'empty' | 'completed' | 'attention' | 'cooldown'; taskId?: string; attemptId?: string; reason?: string; workspacePath?: string; retryAt?: string | null; usage?: 'known' | 'unknown' }
 export interface ThinExecutor {
   preflight(environment: NodeJS.ProcessEnv): Promise<{ observation?: QuotaReport; blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
-  execute(input: { sessionId?: string; prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ sessionId?: string; observation?: QuotaReport; ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
+  execute(input: { directOutput?: string; sessionId?: string; prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ sessionId?: string; observation?: QuotaReport; ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
 }
 
 async function readBoundedJson(path: string, limit: number) {
@@ -56,14 +56,17 @@ export function codexThinExecutor(): ThinExecutor {
       return { observation: quotaReport(observation, observation.resetAt), blocked: observation.state !== 'available', reason: observation.reason, retryAt: observation.resetAt, usage: observation.state === 'unknown' ? 'unknown' : 'known' }
     },
     async execute(input) {
-      if (input.sessionId && !await verifyCodexSession(input.environment, input.sessionId, input.cwd))
+      if (input.sessionId && !await verifyCodexSession(input.environment, input.sessionId, input.directOutput ? null : input.cwd))
         return { ok: false, quotaBlocked: false, reason: 'Original Codex session is missing or its working directory changed. Inspect the preserved workspace.' }
       const controller = new AbortController()
       const collector = new ExecutorSignalCollector('codex', 'thin-worker', () => controller.abort(new Error('Executor resources unavailable')))
       const diagnostic = new ThinSandboxDiagnostic()
       const tokenUsage = new CodexUsageCollector()
       const signal = AbortSignal.any([input.signal, controller.signal])
-      const args = ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, ...(input.sessionId ? ['resume', input.sessionId, 'Continue the interrupted task from the preserved session and workspace. Verify existing progress before continuing. Do not repeat completed actions.'] : [input.prompt])]
+      const resumePrompt = input.directOutput
+        ? 'Continue the original text-only task from this session. Return the final answer directly. Do not modify files or repeat completed actions.'
+        : 'Continue the interrupted task from the preserved session and workspace. Verify existing progress before continuing. Do not repeat completed actions.'
+      const args = ['exec', '--sandbox', input.directOutput ? 'read-only' : 'workspace-write', ...(input.directOutput ? ['--output-last-message', input.directOutput] : []), '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, ...(input.sessionId ? ['resume', input.sessionId, resumePrompt] : [input.prompt])]
       const result = await runCommand('codex', args, { cwd: input.cwd, env: input.environment, signal, timeoutMs: input.timeoutMs, maxOutputBytes: 0, onStdout: chunk => { collector.push('stdout', chunk); diagnostic.push(chunk); tokenUsage.push(chunk) }, onStderr: chunk => collector.push('stderr', chunk) })
       const observation = collector.finish()
       if (input.sessionId && tokenUsage.sessionId !== input.sessionId && !observation)
@@ -73,7 +76,7 @@ export function codexThinExecutor(): ThinExecutor {
       if (observation?.state === 'cooling_down' && !retryAt && !input.signal.aborted) {
         const status = await queryCodexQuota(observation.profileId, input.environment)
         retryAt = quotaDeadline(status)
-        if (status.state === 'cooling_down') statusObservation = status
+        if (status.state === 'cooling_down' || status.state === 'action_required') statusObservation = status
       }
       return { sessionId: tokenUsage.sessionId, observation: statusObservation ? quotaReport(statusObservation, retryAt) : undefined, retryAt, ok: result.ok && !observation, reason: observation?.reason ?? (result.timedOut ? 'Executor timed out' : input.signal.aborted ? 'Execution authority or connection ended' : result.ok ? 'Executor completed' : 'Executor exited without a usable result'), quotaBlocked: observation?.state === 'cooling_down' || observation?.state === 'action_required', diagnostic: diagnostic.finish(), tokenUsage: tokenUsage.finish(result.ok && !observation) }
     },
@@ -146,8 +149,8 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
         if (quotaId) {
           let resumable = false
           const sessionId = result.sessionId ?? input.sessionId
-          if (sessionId && checkpointWorkspace && phase !== 'conflict') {
-            try { await saveCheckpoint(attempt.id, { sessionId, workspace: checkpointWorkspace, scope, inputs }); resumable = true }
+          if (sessionId && (checkpointWorkspace || input.directOutput) && phase !== 'conflict') {
+            try { await saveCheckpoint(attempt.id, { sessionId, workspace: checkpointWorkspace ?? null, scope, inputs }); resumable = true }
             catch { /* Keep the task reserved for human inspection. */ }
           }
           const observation = result.observation ?? { state: 'cooldown', retryAt, windows: [] }
@@ -177,15 +180,49 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       const retryAt = blockedExecution?.retryAt
       return { state: blockedExecution ? 'cooldown' : 'attention', taskId: task.id, attemptId: attempt.id, reason: handoff, workspacePath, retryAt, usage }
     }
+    const publishResult = async (packagePath: string, decision: ReturnType<typeof workerAcceptanceDecisionSchema.parse> | null): Promise<ThinOnceOutcome> => {
+      const output = await publishThinArtifact({ ...credential, projectId: options.projectId, ...fence, path: packagePath, assertAuthority: heartbeat, signal: controller.signal })
+      try {
+        await request('POST', '/api/v1/thin-workers/result', { ...fence, resultKey: randomUUID(), outcome: decision?.decision === 'changes_requested' ? 'attention' : 'done', summary: decision?.summary ?? (workspacePath ? 'Task artifact submitted for review' : 'Direct answer submitted'), outputId: output.outputId, ...(decision ? { acceptanceDecision: decision.decision } : {}) }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+      } catch (error) {
+        if (error instanceof ApiTransportError && error.mutationMayHaveCommitted) return { state: 'attention', taskId: task.id, attemptId: attempt.id, reason: 'Result response was lost; inspect the attempt before taking further action', workspacePath, usage }
+        throw error
+      }
+      return { state: decision?.decision === 'changes_requested' ? 'attention' : 'completed', taskId: task.id, attemptId: attempt.id, workspacePath, usage, ...(decision?.decision === 'changes_requested' ? { reason: 'Acceptance requested changes; inspect the recorded artifact' } : {}) }
+    }
     try {
       await options.onPhase?.('preparing')
       await heartbeat()
-      const requirement = await request<{ id: string; title: string; description: string | null }>('GET', `/api/v1/requirements/${attempt.requirementId}`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
-      const rawEntries = await request<unknown[]>('GET', `/api/v1/requirements/${attempt.requirementId}/repositories`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+      const requirement = await request<{ id: string; title: string; description: string | null; workflow?: { worktreeMode: string; delivery: { method: string } } }>('GET', `/api/v1/requirements/${attempt.requirementId}`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+      const direct = requirement.workflow?.worktreeMode === 'none' && requirement.workflow.delivery.method === 'none'
+        && !task.tags?.some(tag => ['worker:integration', 'worker:coordinator', 'worker:acceptance'].includes(tag))
+      const rawEntries = direct ? [] : await request<unknown[]>('GET', `/api/v1/requirements/${attempt.requirementId}/repositories`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
       const entries = normalizeRequirementRepositoryEntries(rawEntries)
-      scope = fingerprint([credential.apiUrl, options.projectId, task.id, attempt.requirementId, attempt.planRevision, options.model, options.effort, codexHome, quotaId, entries.map(e => [e.link.id, e.repository.id, e.repository.canonicalKey, e.link.workingBranch, e.link.baseBranch])])
+      scope = fingerprint([credential.apiUrl, options.projectId, task.id, attempt.requirementId, attempt.planRevision, options.model, options.effort, codexHome, quotaId, ...(direct ? ['direct'] : []), entries.map(e => [e.link.id, e.repository.id, e.repository.canonicalKey, e.link.workingBranch, e.link.baseBranch])])
       const saved = lane.resumedFrom ? await readCheckpoint(lane.resumedFrom, scope, options.projectId, task.id).catch(() => null) : null
-      if (lane.resumedFrom && !saved) return finish('Saved session or workspace is missing or changed. Inspect the original attempt before retrying.')
+      if (lane.resumedFrom && (!saved || direct !== (saved.workspace === null))) return finish('Saved session or workspace is missing or changed. Inspect the original attempt before retrying.')
+      if (direct) {
+        // Only the process sandbox is transient. The original session holds the work in progress.
+        const directOutput = join(childRoot, 'answer.txt')
+        const prompt = `Complete this text-only task. Return the answer directly. Do not modify files or perform external actions.\nRequirement: ${requirement.title}\n${requirement.description ?? ''}\nTask: ${task.title}\n${task.description ?? ''}`
+        await options.onPhase?.('executing')
+        const execution = await execute({ sessionId: saved?.sessionId, directOutput, prompt, cwd: home, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
+        if (!execution.ok || controller.signal.aborted) return finish(execution.reason)
+        await options.onPhase?.('publishing')
+        await heartbeat()
+        const file = await open(directOutput, constants.O_RDONLY | constants.O_NOFOLLOW)
+        let report: string
+        try {
+          const info = await file.stat()
+          if (!info.isFile() || info.size > 1048576) return finish('Direct answer is not a bounded text result')
+          report = (await file.readFile('utf8')).trim()
+        } finally { await file.close() }
+        if (!report) return finish('The executor returned no answer')
+        const path = join(childRoot, 'task-delivery.json')
+        const manifest = { version: 1, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, repositories: [] }
+        await writeFile(path, JSON.stringify({ version: 1, manifest, report, repositories: [] }), { mode: 0o600, flag: 'wx' })
+        return await publishResult(path, null)
+      }
       const workspace = saved?.workspace ?? await provisionThinWorkspace({ config: options.config, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, entries, assertAuthority: heartbeat, signal: controller.signal })
       checkpointWorkspace = workspace
       workspacePath = workspace.rootPath
@@ -304,14 +341,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
           if (delivery.state === 'uncertain') return finish('Git push outcome is uncertain; inspect the delivery before retrying')
         }
       }
-      const output = await publishThinArtifact({ ...credential, projectId: options.projectId, ...fence, path: packagePath, assertAuthority: heartbeat, signal: controller.signal })
-      try {
-        await request('POST', '/api/v1/thin-workers/result', { ...fence, resultKey: randomUUID(), outcome: decision?.decision === 'changes_requested' ? 'attention' : 'done', summary: decision?.summary ?? 'Task artifact submitted for review', outputId: output.outputId, ...(decision ? { acceptanceDecision: decision.decision } : {}) }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
-      } catch (error) {
-        if (error instanceof ApiTransportError && error.mutationMayHaveCommitted) return { state: 'attention', taskId: task.id, attemptId: attempt.id, reason: 'Result response was lost; inspect the attempt before taking further action', workspacePath, usage }
-        throw error
-      }
-      return { state: decision?.decision === 'changes_requested' ? 'attention' : 'completed', taskId: task.id, attemptId: attempt.id, workspacePath, usage, ...(decision?.decision === 'changes_requested' ? { reason: 'Acceptance requested changes; inspect the recorded artifact' } : {}) }
+      return await publishResult(packagePath, decision)
     } catch (error) {
       const reason = controller.signal.aborted ? 'Attempt interrupted; inspect the preserved workspace and external effects'
         : error instanceof ApiTransportError ? 'TW connection interrupted; inspect the preserved workspace and attempt state'

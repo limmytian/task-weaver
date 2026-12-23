@@ -57,8 +57,15 @@ Project managers can use the Workers panel or the task detail view.
 An interrupted attempt loses its lease. The server keeps the task in progress
 and checks permissions, plan, dependencies, model and delivery records before
 granting a fresh lease. The node retains the session reference outside the
-workspace and verifies the original session and working directory before
-running Codex resume. Private session contents stay on the node.
+workspace and verifies the original session before running Codex resume.
+Private session contents stay on the node.
+
+Ordinary text tasks with both `worktreeMode` and `delivery.method` set to
+`none` run read-only without a persistent task workspace. Their temporary
+process directory can disappear between attempts. The worker resumes the
+same session, captures the final answer and registers it as verified task
+evidence. Repository work, coordination, acceptance and integration retain
+their workspace checks. A missing workspace for those tasks requires inspection.
 
 If the workspace or session is missing, the plan changed, or a Git operation
 might have taken effect, inspect the attempt and any external effects. Use the

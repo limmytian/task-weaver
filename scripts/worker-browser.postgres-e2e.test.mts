@@ -44,7 +44,7 @@ test('browser inspects and resolves an expired worker with live authorization', 
     : new Response(`<div id="root"></div><script>${bundle.outputFiles[0].text}</script>`, { headers: { 'content-type': 'text/html' } });
   const { chromium } = require(playwrightPath!);
   const browser = await chromium.launch({ headless: true, executablePath: process.env.TW_BROWSER_EXECUTABLE }); t.after(() => browser.close());
-  const context = await browser.newContext();
+  const context = await browser.newContext({ timezoneId: 'America/Los_Angeles', locale: 'en-US' });
   await context.addCookies(f.owner.headers.get('cookie')!.split('; ').map(pair => { const index = pair.indexOf('='); return { name: pair.slice(0, index), value: pair.slice(index + 1), url: origin }; }));
   const page = await context.newPage();
   page.on('pageerror', (error: Error) => console.error(error.message));
@@ -70,6 +70,13 @@ test('browser inspects and resolves an expired worker with live authorization', 
   await page.reload();
   await page.getByText('Waiting for quota', { exact: true }).waitFor();
   await page.getByText(/5 hours.*0% remaining/).waitFor();
+  const reset = source!.retryAt!.toLocaleString('en-US', { timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'long' });
+  await page.getByText('Reset ' + reset, { exact: false }).waitFor();
+  await page.reload();
+  await page.getByText('Reset ' + reset, { exact: false }).waitFor();
+  const unchanged = await db.query.workerQuotaSources.findFirst({ where: eq(workerQuotaSources.id, source!.id) });
+  assert.equal(unchanged!.probe, null);
+  assert.equal(unchanged!.refreshAt, null);
   await page.getByRole('button', { name: 'Pause auto-resume' }).click();
   await page.getByRole('button', { name: 'Enable auto-resume' }).waitFor();
   await page.getByRole('button', { name: 'Refresh quota' }).click();

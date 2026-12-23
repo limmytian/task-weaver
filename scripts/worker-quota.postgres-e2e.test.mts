@@ -10,6 +10,7 @@ import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { createDb, runMigrations, requirements, tasks, workerAttempts } from '../packages/db/src/index';
 
+import { BASIC_WORKFLOW } from '../packages/contracts/src/index';
 import { createThinWorkerService } from '../packages/core/src/services/thin-worker';
 import { resourcePostgresFixture } from '../apps/api/src/resource-postgres-fixture';
 import { runThinOnce, type ThinExecutor } from '../apps/cli/src/thin-worker';
@@ -172,7 +173,9 @@ else if (process.argv.includes('app-server')) {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: id }))
   if (process.argv.includes('resume')) {
     fs.appendFileSync(log, 'R')
-    fs.writeFileSync('result.md', 'Verified native continuation')
+    const output = process.argv.indexOf('--output-last-message')
+    if (output > 0 && (!process.argv.includes('read-only') || fs.existsSync(fs.readFileSync(log + '.cwd', 'utf8')))) process.exit(1)
+    fs.writeFileSync(output > 0 ? process.argv[output + 1] : 'result.md', 'Verified native continuation')
   } else {
     fs.appendFileSync(log, 'E')
     fs.writeFileSync(log + '.cwd', process.cwd())
@@ -193,5 +196,22 @@ else if (process.argv.includes('app-server')) {
     assert.equal(continued.state, 'completed', JSON.stringify(continued));
     assert.equal(continued.workspacePath, stopped.workspacePath);
     assert.equal(await readFile(log, 'utf8'), 'QEQR');
+
+    await db.update(requirements).set({ workflow: { ...BASIC_WORKFLOW, worktreeMode: 'none' } }).where(eq(requirements.id, req!.id));
+    const direct = await addTask('Return a direct answer without a persistent workspace');
+    const directOptions = { ...native, quotaSource: 'direct' };
+    const paused = await runThinOnce(directOptions);
+    assert.equal(paused.state, 'cooldown', JSON.stringify(paused));
+    assert.equal(paused.taskId, direct.id);
+    assert.equal(paused.workspacePath, undefined);
+    await assert.rejects(readFile(join(root, '.task-weaver', 'task-workspaces', projectId, direct.id)), { code: 'ENOENT' });
+    assert.equal((await runThinOnce(directOptions)).state, 'cooldown');
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(paused.retryAt!) - Date.now()) + 20));
+    const answer = await runThinOnce(directOptions);
+    assert.equal(answer.state, 'completed', JSON.stringify(answer));
+    assert.equal(answer.workspacePath, undefined);
+    const delivered = await db.query.workerAttempts.findFirst({ where: eq(workerAttempts.id, answer.attemptId!) });
+    assert.ok(delivered?.result?.outputId);
+    assert.equal(await readFile(log, 'utf8'), 'QEQRQEQR');
   } finally { process.env.PATH = originalPath; }
 });

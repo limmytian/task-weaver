@@ -40,7 +40,7 @@ export async function sharedPreflight(input: {
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i
 const directory = () => join(homedir(), '.task-weaver', 'quota-sessions')
 export const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-type Checkpoint = { sessionId: string; workspace: CompositeWorkspace; scope: string; inputs?: string }
+type Checkpoint = { sessionId: string; workspace: CompositeWorkspace | null; scope: string; inputs?: string }
 
 export async function saveCheckpoint(id: string, checkpoint: Checkpoint) {
   if (!uuid.test(id) || !uuid.test(checkpoint.sessionId)) throw new Error('Invalid recovery identity')
@@ -56,9 +56,11 @@ export async function readCheckpoint(id: string, scope: string, projectId: strin
     if (!stat.isFile() || stat.size > 1048576 || (stat.mode & 0o077)) throw new Error('Unsafe checkpoint')
     const saved = JSON.parse(await handle.readFile('utf8')) as Checkpoint
     const workspace = saved.workspace
+    if (!uuid.test(saved.sessionId) || saved.scope !== scope) throw new Error('Recovery scope changed')
+    if (workspace === null) return saved
     const parent = join(homedir(), '.task-weaver', 'task-workspaces', projectId, taskId)
     const original = workspace.rootPath.split('/').at(-1)!
-    if (!uuid.test(saved.sessionId) || saved.scope !== scope || !uuid.test(original) || workspace.rootPath !== join(parent, original)
+    if (!uuid.test(original) || workspace.rootPath !== join(parent, original)
       || await realpath(workspace.rootPath) !== join(await realpath(parent), original)
       || workspace.manifestPath !== join(workspace.rootPath, 'repository-manifest.json')) throw new Error('Recovery scope changed')
     for (const repo of workspace.repositories) {

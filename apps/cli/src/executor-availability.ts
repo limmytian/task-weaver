@@ -50,7 +50,7 @@ export function classifyExecutorLine(tool: ExecutorTool, line: string, stream: '
     if (event.type === 'result' && event.is_error !== true) return null
     const error = event.error
     const code = typeof error === 'object' ? error?.code ?? error?.type ?? error?.codex_error_info : event.code ?? event.subtype
-    if (typeof code === 'string' && codes[code]) {
+    if (typeof code === 'string' && Object.hasOwn(codes, code) && codes[code]) {
       const retry = error?.retry_after ?? event.retryAfterSeconds
       return { failure: codes[code], source: 'structured_error' as const, resetAt: providerReset(error?.resets_at ?? error?.resetsAt ?? error?.reset_at ?? error?.resetAt), retryAfterSeconds: typeof retry === 'number' && retry >= 0 && retry <= 604800 ? retry : null }
     }
@@ -127,23 +127,39 @@ export function parseCodexQuota(result: any, profileId: string, now = new Date()
 /** Read-only JSON-RPC. No thread, turn, model prompt, credential scraping or reset-credit redemption. */
 export async function queryCodexQuota(profileId: string, env = process.env, command = 'codex', timeoutMs = 8000): Promise<ExecutorObservation> {
   const observedAt = new Date()
-  const result = await readCodexStatus(env, command, timeoutMs, 'account/rateLimits/read')
+  const response = await readCodexStatus(env, command, timeoutMs, 'account/rateLimits/read')
+  if (response?.error) {
+    const error = response.error
+    const signal = classifyExecutorLine('codex', JSON.stringify({ type: 'error', error: error.data?.code ? error.data : error }), 'stdout')
+    if (signal) {
+      const observed = failureObservation('codex', profileId, signal.failure, signal.source, observedAt, 'resetAt' in signal ? signal.resetAt : null)
+      if ('retryAfterSeconds' in signal) observed.retryAfterSeconds = signal.retryAfterSeconds
+      observed.resetAt = quotaDeadline(observed)
+      return observed
+    }
+  }
+  const result = response?.result
   if (!result) return { ...failureObservation('codex',profileId,'unknown_failure','unsupported'), failure:null, reason:'Quota status unavailable or unsupported by this executor version/authentication mode.' }
   return parseCodexQuota(result, profileId, observedAt)
 }
 
-export async function verifyCodexSession(env: NodeJS.ProcessEnv, threadId: string, cwd: string) {
-  const result = await readCodexStatus(env, 'codex', 8000, 'thread/read', { threadId, includeTurns: false }) as { thread?: { id?: string; cwd?: string } } | null
-  if (result?.thread?.id !== threadId || !result.thread.cwd) return false
+export async function verifyCodexSession(env: NodeJS.ProcessEnv, threadId: string, cwd: string | null) {
+  const response = await readCodexStatus(env, 'codex', 8000, 'thread/read', { threadId, includeTurns: false })
+  const result = response?.result as { thread?: { id?: string; cwd?: string } } | null
+  if (result?.thread?.id !== threadId) return false
+  // Direct tasks have no durable working directory. Their session is bound by the private checkpoint.
+  if (cwd === null) return true
+  if (!result.thread.cwd) return false
   try { return await realpath(result.thread.cwd) === await realpath(cwd) }
   catch { return false }
 }
 
-function readCodexStatus(env: NodeJS.ProcessEnv, command: string, timeoutMs: number, method: string, params?: object): Promise<unknown> {
+type StatusResponse = { result?: unknown; error?: { code?: unknown; data?: { code?: unknown } } } | null
+function readCodexStatus(env: NodeJS.ProcessEnv, command: string, timeoutMs: number, method: string, params?: object): Promise<StatusResponse> {
   return new Promise(resolve => {
     const child = spawn(command,['app-server','--stdio'],{ env, stdio:['pipe','pipe','pipe'] })
     let settled = false, pending = '', total = 0
-    const finish = (value: unknown) => { if (settled) return; settled=true; clearTimeout(timer); child.kill('SIGTERM'); const kill=setTimeout(()=>child.kill('SIGKILL'),1000); kill.unref(); child.once('close',()=>clearTimeout(kill)); resolve(value) }
+    const finish = (value: StatusResponse) => { if (settled) return; settled=true; clearTimeout(timer); child.kill('SIGTERM'); const kill=setTimeout(()=>child.kill('SIGKILL'),1000); kill.unref(); child.once('close',()=>clearTimeout(kill)); resolve(value) }
     const timer = setTimeout(()=>finish(null),timeoutMs)
     child.on('error',()=>finish(null)); child.on('close',()=>finish(null))
     child.stdin.on('error',()=>finish(null))
@@ -156,7 +172,7 @@ function readCodexStatus(env: NodeJS.ProcessEnv, command: string, timeoutMs: num
       const lines=pending.split('\n'); pending=lines.pop()!
       for (const line of lines) { let value:any; try { value=JSON.parse(line) } catch { continue }
         if(value.id===1) { if(value.error) return finish(null); send({method:'initialized'}); send({id:2,method,params}) }
-        if(value.id===2) return finish(value.error ? null : value.result)
+        if(value.id===2) return finish(value.error ? { error: value.error } : { result: value.result })
       }
     })
   })

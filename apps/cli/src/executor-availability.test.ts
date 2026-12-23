@@ -53,3 +53,24 @@ test('only exhausted windows for the active quota bucket determine the deadline'
   assert.equal(parseCodexQuota({ rateLimitsByLimitId: { other } }, 'local', now).state, 'unknown')
   assert.equal(parseCodexQuota({ rateLimitsByLimitId: { codex: { primary: window(10), secondary: { usedPercent: 100 } } } }, 'local', now).resetAt, null)
 })
+
+test('status reads distinguish authentication, billing and quota errors without retaining provider text', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tw-status-errors-'))
+  try {
+    const file = join(dir, 'codex')
+    writeFileSync(file, `#!/usr/bin/env node
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id } = JSON.parse(line)
+  if (id === 1) console.log(JSON.stringify({ id, result: {} }))
+  if (id === 2) console.log(JSON.stringify({ id, error: { code: -32000, data: { code: process.env.STATUS_CODE, retry_after: 15, message: 'private' } } }))
+})
+`, { mode: 0o700 })
+    const read = (code: string) => queryCodexQuota('local', { ...process.env, STATUS_CODE: code }, file)
+    assert.equal((await read('invalid_api_key')).failure, 'auth_required')
+    assert.equal((await read('billing_error')).failure, 'billing_blocked')
+    const quota = await read('usage_limit_reached')
+    assert.equal(Date.parse(quota.resetAt!) - Date.parse(quota.observedAt), 15000)
+    assert.equal(JSON.stringify(quota).includes('private'), false)
+    assert.equal((await read('unsupported')).state, 'unknown')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
