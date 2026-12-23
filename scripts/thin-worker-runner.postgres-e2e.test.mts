@@ -161,19 +161,79 @@ test('once worker runs a bounded deterministic executor and parks empty results'
   const actualFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const target = String(input);
-    if (!target.startsWith('https://api.github.com/repos/fixture/git-runner/')) return actualFetch(input, init);
+    const remote = target.startsWith('https://api.github.com/repos/fixture/git-second/') ? join(root, 'second-remote.git') : bare;
+    if (remote === bare && !target.startsWith('https://api.github.com/repos/fixture/git-runner/')) return actualFetch(input, init);
     const endpoint = target.split('/').at(-1)!;
-    if (target.includes('/compare/')) { const [base, head] = endpoint.split('...'); const ancestor = git(bare, 'merge-base', base!, head!); return new Response(JSON.stringify({ status: ancestor === base ? 'ahead' : 'diverged', base_commit: { sha: base }, merge_base_commit: { sha: ancestor } }), { status: 200 }); }
-    const branch = decodeURIComponent(endpoint); return new Response(JSON.stringify({ name: branch, commit: { sha: git(bare, 'rev-parse', `refs/heads/${branch}`) } }), { status: 200 });
+    if (target.includes('/compare/')) { const [base, head] = endpoint.split('...'); const ancestor = git(remote, 'merge-base', base!, head!); return new Response(JSON.stringify({ status: ancestor === base ? 'ahead' : 'diverged', base_commit: { sha: base }, merge_base_commit: { sha: ancestor } }), { status: 200 }); }
+    const branch = decodeURIComponent(endpoint); return new Response(JSON.stringify({ name: branch, commit: { sha: git(remote, 'rev-parse', `refs/heads/${branch}`) } }), { status: 200 });
   }) as typeof fetch;
   try {
     const gitExecutor: ThinExecutor = { ...executor, async execute(input) { const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(join(input.cwd, 'repository-manifest.json'), 'utf8')); await writeFile(join(input.cwd, manifest.repositories[0].relativePath, input.prompt.includes('Git task B') ? 'worker-b.txt' : 'worker.txt'), 'delivered\n'); await writeFile(join(input.cwd, 'result.md'), 'Git delivery verified\n'); return { ok: true, reason: 'Fixture Git work', quotaBlocked: false }; } };
+    git(bare, 'update-ref', 'refs/heads/dev', git(seed, 'rev-parse', 'HEAD'));
+    const api = async (path: string, method: string, body: unknown) => {
+      const res = await fetch(apiUrl + '/api/v1/' + path, { method, headers: { authorization: 'Bearer ' + owner.rawKey, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.ok(res.ok, await res.clone().text());
+      return res.json() as Promise<any>;
+    };
+    const projectPath = 'projects/' + f.project.id;
+    const defaults = { workspace: 'git', branch: 'dev', repositoryId: gitRepo!.id };
+    await api(projectPath, 'PATCH', { execution: defaults });
+    const shared = [];
+    for (const title of ['Git task A', 'Git task B']) {
+      const req = await api(projectPath + '/requirements', 'POST', { title, status: 'approved' });
+      assert.equal(req.executionDefaults.branch, 'dev');
+      await api(projectPath + '/tasks', 'POST', { requirementId: req.id, title });
+      const direct = await api(projectPath + '/tasks', 'POST', { requirementId: req.id, title: 'Summary', description: 'Write back a direct answer without Git', priority: 'low' });
+      const files = await api(projectPath + '/tasks', 'POST', { requirementId: req.id, title: 'Report', description: 'Upload the attachments without Git', priority: 'low' });
+      assert.equal(direct.expectedAt, null);
+      assert.equal(files.expectedAt, null);
+      shared.push(req.id);
+    }
+    await api(projectPath, 'PATCH', { execution: { ...defaults, branch: 'other' } });
+    const sharedRuns = await Promise.all(shared.map((requirementId, index) => runThinOnce({ ...opts, requirementId,
+      gitIdentity: { name: 'Fixture', email: 'fixture@example.test' }, executor: gitExecutor, config: { ...config, nodeId: 'shared-' + index } })));
+    assert.ok(sharedRuns.every(run => run.state === 'completed' && !run.workspacePath), JSON.stringify(sharedRuns));
+    assert.equal(git(bare, 'show', 'dev:worker.txt'), 'delivered');
+    assert.equal(git(bare, 'show', 'dev:worker-b.txt'), 'delivered');
+    assert.match(git(bare, 'log', 'dev', '-2', '--format=%B'), /Signed-off-by: Fixture/);
+    assert.deepEqual(git(bare, 'branch', '--format=%(refname:short)').split('\n').sort(), ['dev', 'main']);
+    for (const mode of ['direct', 'files']) {
+      const result = await runThinOnce({ ...opts, requirementId: shared[0], config: { apiUrl, apiKey: config.apiKey, nodeId: 'mixed-' + mode },
+        executor: { ...executor, async execute(input) {
+          if (mode === 'direct') {
+            assert.ok(input.directOutput);
+            await writeFile(input.directOutput, 'Direct result');
+          } else {
+            const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(join(input.cwd, 'repository-manifest.json'), 'utf8'));
+            assert.equal(manifest.repositories.length, 0);
+            await writeFile(join(input.cwd, 'result.md'), 'File report');
+          }
+          return { ok: true, reason: 'Verified', quotaBlocked: false };
+        } } });
+      assert.equal(result.state, 'completed', JSON.stringify(result));
+      assert.equal(result.workspacePath, undefined);
+    }
+    await api(projectPath, 'PATCH', { execution: {} });
     const gitRuns = await Promise.all(['git-fixture-a', 'git-fixture-b'].map(nodeId => runThinOnce({ ...opts, requirementId: gitReq!.id, gitIdentity: { name: 'Fixture', email: 'fixture@example.test' }, executor: gitExecutor, config: { ...config, nodeId } })));
     assert.deepEqual(new Set(gitRuns.map(run => run.taskId)), new Set([gitTask!.id, gitTaskB!.id]));
     assert.ok(gitRuns.every(run => run.state === 'completed'), JSON.stringify(gitRuns));
     const tip = git(bare, 'rev-parse', 'refs/heads/main');
     for (const run of gitRuns) { const rows = await db.select().from(thinGitDeliveries).where(eq(thinGitDeliveries.attemptId, run.attemptId!)); const stored = rows.find(row => row.state === 'confirmed'); assert.ok(stored, JSON.stringify(rows.map(row => row.state))); git(bare, 'merge-base', '--is-ancestor', stored.proposedHead, tip); }
     assert.equal(git(bare, 'show', `${tip}:worker.txt`), 'delivered'); assert.equal(git(bare, 'show', `${tip}:worker-b.txt`), 'delivered');
+    const [collection] = await db.insert(tasks).values({ projectId: f.project.id, requirementId: gitReq!.id,
+      title: 'Collect delivered versions', tags: ['worker:collect'], createdBy: f.owner.context.actor.id }).returning();
+    await db.insert(taskDependencies).values([gitTask!, gitTaskB!].map(item => ({ taskId: collection!.id, dependsOnTaskId: item.id })));
+    await db.insert(taskDependencies).values({ taskId: gitAcceptance!.id, dependsOnTaskId: collection!.id });
+    const collected = await runThinOnce({ ...opts, config: { ...config, nodeId: 'collection-fixture' }, requirementId: gitReq!.id, executor: { ...executor, async execute(input) {
+      const versions = JSON.parse(await (await import('node:fs/promises')).readFile(join(input.cwd, 'inputs/manifest.json'), 'utf8'));
+      assert.equal(versions.length, 2);
+      await writeFile(join(input.cwd, 'result.md'), 'Both upstream versions were already delivered.');
+      return { ok: true, reason: 'Collected', quotaBlocked: false };
+    } } });
+    assert.equal(collected.state, 'completed', collected.reason);
+    assert.equal(collected.taskId, collection!.id);
+    assert.equal(git(bare, 'rev-parse', 'main'), tip);
+    assert.equal((await db.select().from(thinGitDeliveries).where(eq(thinGitDeliveries.attemptId, collected.attemptId!))).length, 0);
     const conflictTasks = await db.insert(tasks).values(['Conflict A', 'Conflict B'].map(title => ({ projectId: f.project.id, requirementId: gitReq!.id, title, createdBy: f.owner.context.actor.id }))).returning();
     await db.insert(taskDependencies).values(conflictTasks.map(item => ({ taskId: gitAcceptance!.id, dependsOnTaskId: item.id, type: 'blocks' as const })));
     let entered = 0; let release!: () => void; const bothReady = new Promise<void>(resolve => { release = resolve; }); let resolutions = 0;
@@ -188,6 +248,11 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     assert.ok(conflictRuns.every(run => run.state === 'completed'), JSON.stringify(conflictRuns)); assert.equal(resolutions, 1);
     assert.equal(git(bare, 'show', 'refs/heads/main:base.txt'), 'resolved both changes');
 
+    const secondBare = join(root, 'second-remote.git');
+    git(root, 'clone', '--bare', bare, secondBare);
+    const [secondRepo] = await db.insert(repositories).values({ ...gitRepo!, id: crypto.randomUUID(), name: 'git-second',
+      canonicalKey: 'second-' + gitReq!.id, httpsCloneUrl: pathToFileURL(secondBare).href }).returning();
+    await db.insert(requirementRepositories).values({ requirementId: gitReq!.id, repositoryId: secondRepo!.id, workingBranch: 'main', baseBranch: 'release' });
     const gitReviewer: ThinExecutor = { ...executor, async execute(input) {
       const fs = await import('node:fs/promises'); const manifest = JSON.parse(await fs.readFile(join(input.cwd, 'repository-manifest.json'), 'utf8'));
       assert.equal(await fs.readFile(join(input.cwd, manifest.repositories[0].relativePath, 'worker.txt'), 'utf8'), 'delivered\n');
@@ -198,7 +263,9 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     } };
     const gitReviewed = await runThinOnce({ ...opts, requirementId: gitReq!.id, executor: gitReviewer, config: { ...config, nodeId: 'git-review-fixture' } });
     assert.equal(gitReviewed.taskId, gitAcceptance!.id); assert.equal(gitReviewed.state, 'completed', gitReviewed.reason);
-    const [acceptedSnapshot] = await db.select().from(workerAcceptanceSnapshots).where(eq(workerAcceptanceSnapshots.attemptId, gitReviewed.attemptId!));
+    const snapshots = await db.select().from(workerAcceptanceSnapshots).where(eq(workerAcceptanceSnapshots.attemptId, gitReviewed.attemptId!));
+    assert.equal(snapshots.length, 2);
+    const acceptedSnapshot = snapshots.find(item => item.repositoryId === gitRepo!.id);
     assert.equal(acceptedSnapshot?.repositoryId, gitRepo!.id); assert.equal(acceptedSnapshot?.commit, git(bare, 'rev-parse', 'refs/heads/main'));
     const [integration] = await db.insert(tasks).values({ projectId: f.project.id, requirementId: gitReq!.id, title: 'Integrate version', tags: ['worker:integration'], createdBy: f.owner.context.actor.id }).returning();
     await db.insert(taskDependencies).values({ taskId: integration!.id, dependsOnTaskId: gitAcceptance!.id, type: 'blocks' });
@@ -270,16 +337,13 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     git(bare, 'update-ref', 'refs/heads/main', targetBefore);
     await assert.rejects(integrationService.confirmGitDelivery(db, { ...integrationFence, deliveryId: nextVersion.id }), /changed after acceptance/);
     git(bare, 'update-ref', 'refs/heads/main', reviewedTip);
-    assert.equal((await integrationService.confirmGitDelivery(db, { ...integrationFence, deliveryId: nextVersion.id })).state, 'confirmed');
-    const recoveryVersion = await integrationService.prepareIntegrationDelivery(db, { ...prepareVersion, operationKey: crypto.randomUUID(), expectedHead: targetBefore, proposedHead: reviewedTip });
-    assert.equal((await integrationService.authorizeIntegrationPush(db, { ...integrationFence, deliveryId: recoveryVersion.id })).shouldPush, true);
-    await integrationService.transitionGitDelivery(db, { ...integrationFence, deliveryId: recoveryVersion.id, event: 'response_lost' });
+    const recoveryVersion = nextVersion;
     await db.update(workerAttempts).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(workerAttempts.id, lane.attempt.id));
     const ownerService = createThinWorkerService(await f.auth.resolve(new Headers({ authorization: `Bearer ${owner.rawKey}` })));
     assert.equal((await ownerService.reconcileGitDelivery(db, { deliveryId: recoveryVersion.id, reason: 'Checked remote version branch after lost response' })).state, 'confirmed');
     await ownerService.resolve(db, { attemptId: lane.attempt.id, disposition: 'retry', retrySafe: true, reason: 'Verified remote version delivery before retry' });
-    git(bare, 'update-ref', 'refs/heads/release', targetBefore);
-    const versionCheckout = join(root, 'version-concurrent'); git(root, 'clone', bare, versionCheckout); git(versionCheckout, 'checkout', '-b', 'release', 'origin/release');
+    git(secondBare, 'update-ref', 'refs/heads/release', targetBefore);
+    const versionCheckout = join(root, 'version-concurrent'); git(root, 'clone', secondBare, versionCheckout); git(versionCheckout, 'checkout', '-b', 'release', 'origin/release');
     git(versionCheckout, 'config', 'user.name', 'Version fixture'); git(versionCheckout, 'config', 'user.email', 'version@example.test');
     await writeFile(join(versionCheckout, 'version-only.txt'), 'version work\n'); await writeFile(join(versionCheckout, 'base.txt'), 'concurrent version change\n'); git(versionCheckout, 'add', '.'); git(versionCheckout, 'commit', '-m', 'Concurrent version work');
     const concurrentVersion = git(versionCheckout, 'rev-parse', 'HEAD'); git(versionCheckout, 'push', 'origin', 'release');
@@ -293,12 +357,15 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     assert.equal(versionResolutions, 1);
     assert.equal(integrated.taskId, integration!.id); assert.equal(integrated.state, 'completed', integrated.reason);
     assert.equal((await db.query.requirements.findFirst({ where: eq(requirements.id, gitReq!.id) }))!.status, 'done');
-    const versionTip = git(bare, 'rev-parse', 'refs/heads/release');
-    git(bare, 'merge-base', '--is-ancestor', acceptedSnapshot!.commit, versionTip);
-    git(bare, 'merge-base', '--is-ancestor', concurrentVersion, versionTip);
-    assert.equal(git(bare, 'show', `${versionTip}:version-only.txt`), 'version work');
-    assert.equal(git(bare, 'show', `${versionTip}:base.txt`), 'resolved version and requirement');
+    const versionTip = git(secondBare, 'rev-parse', 'refs/heads/release');
+    git(secondBare, 'merge-base', '--is-ancestor', acceptedSnapshot!.commit, versionTip);
+    git(secondBare, 'merge-base', '--is-ancestor', concurrentVersion, versionTip);
+    assert.equal(git(secondBare, 'show', `${versionTip}:version-only.txt`), 'version work');
+    assert.equal(git(secondBare, 'show', `${versionTip}:base.txt`), 'resolved version and requirement');
     const versionRows = await db.select().from(thinGitDeliveries).where(eq(thinGitDeliveries.attemptId, integrated.attemptId!));
+    assert.equal(versionRows.length, 1);
+    assert.equal(versionRows[0]!.repositoryId, secondRepo!.id);
+    assert.equal(git(bare, 'rev-parse', 'release'), reviewedTip);
     assert.ok(versionRows.some(row => row.purpose === 'integration' && row.state === 'confirmed' && row.acceptedCommit === acceptedSnapshot!.commit));
     const [plannedGitReq] = await db.insert(requirements).values({ projectId: f.project.id, title: 'Code planner fixture', status: 'approved', createdBy: f.owner.context.actor.id }).returning();
     await db.insert(requirementRepositories).values({ requirementId: plannedGitReq!.id, repositoryId: gitRepo!.id, workingBranch: 'main', baseBranch: 'release' });

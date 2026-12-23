@@ -109,7 +109,10 @@ export function createAuthorizedMcpExecutor(db: Database, identity: VerifiedRequ
       case "tw_requirement_dependencies_add": return requirements.addRequirementDependency(db, id, raw.dependsOnRequirementId as string, raw.type as "blocks" | "related", actor, raw.description as string | undefined);
       case "tw_requirement_dependencies_remove": return requirements.removeRequirementDependency(db, raw.dependencyId as string, actor, id);
       case "tw_tasks_list": return paged(await tasks.listTasks(db, { ...listTasksSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), view: "summary" }));
-      case "tw_tasks_get": return tasks.getTask(db, id);
+      case "tw_tasks_get": {
+        const { preview, submissions } = await tasks.getTaskDetail(db, id);
+        return { ...await tasks.getTask(db, id), preview, submissions };
+      }
       case "tw_tasks_create": return tasks.createTask(db, createTaskSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), actor);
       case "tw_tasks_review": return taskReview(db, identity, id);
       case "tw_tasks_decide_review": return taskReview(db, identity, id, raw.decision);

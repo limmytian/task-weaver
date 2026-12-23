@@ -1,3 +1,4 @@
+import { resolveExecution } from '@task-weaver/contracts';
 import { assertReviews, recordReview, reviewsSatisfied, reviewState } from './task-reviews';
 import { taskReviews } from '@task-weaver/db';
 import { workerQuotaSources } from '@task-weaver/db';
@@ -92,6 +93,46 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     if (!project || project.status !== 'active') throw new NotFoundError('Project not found');
     return project;
   };
+  async function executionContext(tx: Database, authority: Authority, task: typeof tasks.$inferSelect) {
+    const requirement = await tx.query.requirements.findFirst({ where: eq(requirements.id, task.requirementId!) });
+    if (!requirement) throw new NotFoundError('Requirement not found');
+    const inputs = [];
+    const dependencies = await tx.select().from(taskDependencies).where(and(eq(taskDependencies.taskId, task.id), eq(taskDependencies.type, 'blocks')));
+    for (const edge of dependencies) {
+      await requireResource(tx, authority, 'task', edge.dependsOnTaskId);
+      const output = await tx.query.workflowOutputs.findFirst({ where: eq(workflowOutputs.taskId, edge.dependsOnTaskId),
+        orderBy: (o, { desc }) => [desc(o.createdAt), desc(o.id)] });
+      if (!output || output.availability !== 'available') continue;
+      if (output.attachmentFileVersionId && output.referenceId) await requireResource(tx, authority, 'document', output.referenceId);
+      inputs.push({ taskId: edge.dependsOnTaskId, outputId: output.id, inlineResult: output.inlineResult, summary: output.summary,
+        attemptId: output.workerAttemptId, fileVersionId: output.attachmentFileVersionId, commit: output.headCommit });
+    }
+    const inlineReview = task.tags?.includes('worker:acceptance') && inputs.length && inputs.length === dependencies.length &&
+      inputs.every(item => item.inlineResult && !item.fileVersionId);
+    const initial = resolveExecution(task, requirement);
+    const needLinks = !inlineReview && (initial.mode === 'git' || task.tags?.includes('worker:acceptance') || requirement.executionDefaults == null);
+    const links = needLinks ? await tx.query.requirementRepositories.findMany({ where: eq(requirementRepositories.requirementId, requirement.id) }) : [];
+    const preview = resolveExecution(task, requirement, links);
+    if (preview.blocker) return { preview, inputs, requirement: { title: requirement.title, description: requirement.description } };
+    if (preview.mode === 'git' && preview.repositoryId && !links.some(link => link.repositoryId === preview.repositoryId)) {
+      const [repo] = await tx.select().from(repositories).where(and(eq(repositories.id, preview.repositoryId), repositoryPredicate(authority))).for('share');
+      if (!repo || repo.status !== 'active' || !preview.branch || requirement.executionDefaults?.repositoryId !== repo.id ||
+          requirement.executionDefaults.branch !== preview.branch) throw new AuthorizationError();
+      await tx.insert(requirementRepositories).values({ requirementId: requirement.id, repositoryId: repo.id,
+        workingBranch: preview.branch, baseBranch: preview.branch }).onConflictDoNothing();
+      await tx.insert(activityLog).values({ entityType: 'requirement', entityId: requirement.id, action: 'repository_linked',
+        actorId: authority.actor.id, actorType: authority.actor.type, metadata: { repositoryId: repo.id, branch: preview.branch, source: 'project' } });
+    }
+    return { preview, inputs, requirement: { title: requirement.title, description: requirement.description } };
+  }
+  async function bindInputs(tx: Database, authority: Authority, task: typeof tasks.$inferSelect, attempt: typeof workerAttempts.$inferSelect) {
+    const context = await executionContext(tx, authority, task);
+    if (context.inputs.length) {
+      const inputIds = context.inputs.map(item => item.outputId).sort();
+      await tx.update(workerAttempts).set({ result: { ...attempt.result, inputIds } }).where(eq(workerAttempts.id, attempt.id));
+    }
+    return context;
+  }
   const acquireTask = async (
     tx: Database,
     authority: Authority,
@@ -105,9 +146,9 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     if (binding?.quotaId || input.quotaId) {
       if (!binding || !input.quotaId || binding.quotaId !== input.quotaId || !binding.canExecute || binding.stoppedAt
         || binding.credentialId !== context.credential.id || binding.nodeId !== input.nodeId || binding.actorId !== authority.actor.id
-        || (binding.model && binding.model !== input.model)) return { attempt: null, task: null };
+        || (binding.model && binding.model !== input.model)) return { attempt: null, task: null, token: undefined };
       const [source] = await tx.select().from(workerQuotaSources).where(and(eq(workerQuotaSources.id, input.quotaId), eq(workerQuotaSources.projectId, input.projectId), eq(workerQuotaSources.actorId, authority.actor.id))).for('update');
-      if (!source || !quotaReady(source, clock())) return { attempt: null, task: null };
+      if (!source || !quotaReady(source, clock())) return { attempt: null, task: null, token: undefined };
       const waits = await tx.select().from(workerAttempts).where(and(
         eq(workerAttempts.projectId, input.projectId), eq(workerAttempts.actorId, authority.actor.id), eq(workerAttempts.nodeId, input.nodeId),
         eq(workerAttempts.status, 'attention'), input.requirementId ? eq(workerAttempts.requirementId, input.requirementId) : undefined,
@@ -133,7 +174,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const token = `twa_${randomBytes(32).toString('hex')}`;
         const [attempt] = await tx.insert(workerAttempts).values({ projectId: input.projectId, requirementId: wait.requirementId, taskId: wait.taskId, actorId: authority.actor.id, credentialId: context.credential.id, workerId: input.workerId, nodeId: input.nodeId, tokenHash: digest(token), planRevision: wait.planRevision, result: { quotaId: source.id, resumedFrom: wait.id }, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).returning();
         const [task] = await tx.select().from(tasks).where(eq(tasks.id, wait.taskId));
-        return { attempt: publicAttempt(attempt!), task, token, resumedFrom: wait.id };
+        return { ...await bindInputs(tx, authority, task!, attempt!), attempt: publicAttempt(attempt!), task, token, resumedFrom: wait.id };
       }
     }
     const [candidate] = await tx.execute(sql`
@@ -146,7 +187,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     `) as unknown as Array<{ task_id: string; plan_revision: number }>;
     if (!candidate) {
       if (input.taskId) throw new NotFoundError('Resource not found');
-      return { attempt: null, task: null };
+      return { attempt: null, task: null, token: undefined };
     }
     await requireResource(tx, authority, 'task', candidate.task_id, 'execution.run');
     await requireResource(tx, authority, 'task', candidate.task_id, 'resource.write');
@@ -159,7 +200,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     `) as unknown as Array<{ requirement_id: string; plan_revision: number; reason: string | null }>;
     if (!eligibility || eligibility.reason) {
       if (input.taskId) throw new ConflictError(eligibility?.reason ?? 'Task is no longer eligible', candidate.plan_revision);
-      return { attempt: null, task: null };
+      return { attempt: null, task: null, token: undefined };
     }
     const token = `twa_${randomBytes(32).toString('hex')}`;
     const [attempt] = await tx.insert(workerAttempts).values({ projectId: input.projectId, requirementId: eligibility.requirement_id, taskId: candidate.task_id, actorId: authority.actor.id, credentialId: context.credential.id, workerId: input.workerId, nodeId: input.nodeId, tokenHash: digest(token), planRevision: eligibility.plan_revision, result: input.quotaId ? { quotaId: input.quotaId } : null, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).returning();
@@ -171,12 +212,12 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     )).orderBy(desc(taskReviews.createdAt)).limit(1);
     const rework = repair ? { feedback: repair.feedback, criteria: repair.config.criteria, checks: repair.checks,
       reviewId: repair.taskId, round: repair.round, evidence: repair.attemptId } : undefined;
-    return { attempt: publicAttempt(attempt!), task, token, rework };
+    return { ...await bindInputs(tx, authority, task!, attempt!), attempt: publicAttempt(attempt!), task, token, rework };
   };
   const acceptanceInputs = async (tx: Database, authority: Awaited<ReturnType<typeof resourceAuthority>>, taskId: string, revision: number) => {
     const dependencies = await tx.select().from(taskDependencies).where(and(eq(taskDependencies.taskId, taskId), eq(taskDependencies.type, 'blocks')));
     if (!dependencies.length || dependencies.length > 100) throw new ValidationError('Acceptance requires bounded blocking dependencies');
-    const inputs: Array<{ taskId: string; outputId: string; documentId: string; fileVersion: number; sha256: string; sizeBytes: number; mimeType: string; originalFilename: string; kind: 'worker' | 'human'; attemptId: string | null; gitDeliveries: Array<{ repositoryId: string; commit: string }> }> = [];
+    const inputs: Array<{ taskId: string; outputId: string; inlineResult: NonNullable<typeof workflowOutputs.$inferSelect.inlineResult>; attemptId: string | null; gitDeliveries: Array<{ repositoryId: string; commit: string }> } | { taskId: string; outputId: string; documentId: string; fileVersion: number; sha256: string; sizeBytes: number; mimeType: string; originalFilename: string; kind: 'worker' | 'human'; attemptId: string | null; gitDeliveries: Array<{ repositoryId: string; commit: string }> }> = [];
     for (const dependency of dependencies) {
       await requireResource(tx, authority, 'task', dependency.dependsOnTaskId);
       const [blocker] = await tx.select().from(tasks).where(eq(tasks.id, dependency.dependsOnTaskId)).for('share');
@@ -185,7 +226,11 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
       const outputId = typeof completed?.result?.outputId === 'string' ? completed.result.outputId : null;
       const [output] = outputId
         ? await tx.select().from(workflowOutputs).where(and(eq(workflowOutputs.id, outputId), eq(workflowOutputs.workerAttemptId, completed!.id))).for('share')
-        : await tx.select().from(workflowOutputs).where(and(eq(workflowOutputs.taskId, blocker.id), eq(workflowOutputs.createdByType, 'human'), eq(workflowOutputs.planRevision, revision), eq(workflowOutputs.type, 'attachment'))).orderBy(desc(workflowOutputs.createdAt)).limit(1).for('share');
+        : await tx.select().from(workflowOutputs).where(and(eq(workflowOutputs.taskId, blocker.id), eq(workflowOutputs.createdByType, 'human'), eq(workflowOutputs.planRevision, revision))).orderBy(desc(workflowOutputs.createdAt)).limit(1).for('share');
+      if (output?.inlineResult && output.type === 'comment' && output.taskId === blocker.id && output.planRevision === revision && output.availability === 'available') {
+        inputs.push({ taskId: blocker.id, outputId: output.id, inlineResult: output.inlineResult, attemptId: output.workerAttemptId, gitDeliveries: [] });
+        continue;
+      }
       if (!output || output.taskId !== blocker.id || output.planRevision !== revision || output.availability !== 'available' || output.type !== 'attachment' || !output.referenceId || !output.attachmentFileVersionId) throw new ConflictError('Acceptance dependency evidence is unavailable', revision);
       await requireResource(tx, authority, 'document', output.referenceId);
       const [document] = await tx.select().from(documents).where(eq(documents.id, output.referenceId)).for('share');
@@ -202,6 +247,12 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     }
     return inputs;
   };
+  async function verifyCollection(tx: Database, authority: Authority, task: typeof tasks.$inferSelect, attempt: typeof workerAttempts.$inferSelect) {
+    const inputs = await acceptanceInputs(tx, authority, task.id, attempt.planRevision);
+    if (canonical(attempt.result?.inputIds) !== canonical(inputs.map(item => item.outputId).sort()))
+      throw new ConflictError('Collection inputs changed. Inspect the source versions.', task.version);
+    return inputs;
+  }
   return {
     async checkQuota(db: Database, raw: z.input<typeof quotaCheckSchema>) {
       const input = quotaCheckSchema.parse(raw);
@@ -541,6 +592,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
           if (prior.purpose !== 'integration' || prior.attemptId !== attempt.id || prior.repositoryId !== input.repositoryId || prior.targetBranch !== source.targetBranch || prior.expectedHead !== input.expectedHead || prior.proposedHead !== input.proposedHead || prior.acceptedCommit !== source.sourceCommit || prior.acceptanceAttemptId !== verified.acceptanceAttemptId) throw new ConflictError('Delivery operation key was already used', requirement.planRevision);
           return prior;
         }
+        if (source.confirmed) throw new ConflictError('This accepted version is already integrated', requirement.planRevision);
         const [active] = await tx.select().from(thinGitDeliveries).where(and(eq(thinGitDeliveries.repositoryId, input.repositoryId), eq(thinGitDeliveries.targetBranch, source.targetBranch), sql`${thinGitDeliveries.state} IN ('prepared', 'pushing', 'uncertain')`));
         if (active) throw new ConflictError('Branch delivery is occupied or requires inspection', requirement.planRevision);
         const [delivery] = await tx.insert(thinGitDeliveries).values({ projectId: project.id, repositoryId: input.repositoryId, attemptId: attempt.id, operationKey: input.operationKey, targetBranch: source.targetBranch, expectedHead: input.expectedHead, proposedHead: input.proposedHead, purpose: 'integration', acceptanceAttemptId: verified.acceptanceAttemptId, acceptedCommit: source.sourceCommit, sourceBranch: source.sourceBranch, state: 'prepared' }).returning();
@@ -565,11 +617,15 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         if (!attempt || !requirement || !task || task.status !== 'in_progress' || requirement.planRevision !== attempt.planRevision || !['approved', 'in_progress'].includes(requirement.status)) throw new ConflictError('Attempt or plan is no longer current', requirement?.planRevision ?? 0);
         await assertReviews(tx, task.id);
         if (task.review || task.tags?.includes('worker:acceptance')) throw new ValidationError('Reviewers cannot publish implementation changes');
+        if (task.tags?.includes('worker:collect')) await verifyCollection(tx, authority, task, attempt);
         if (task.tags?.includes('worker:integration')) throw new ValidationError('Integration tasks cannot prepare task-branch deliveries');
         const [repository] = await tx.select().from(repositories).where(and(eq(repositories.id, input.repositoryId), repositoryPredicate(authority))).for('share');
         if (!repository) throw new NotFoundError('Resource not found');
         if (repository.status !== 'active') throw new ValidationError('Repository is archived');
         const [link] = await tx.select().from(requirementRepositories).where(and(eq(requirementRepositories.requirementId, requirement.id), eq(requirementRepositories.repositoryId, input.repositoryId))).for('share');
+        const preview = resolveExecution(task, requirement, link ? [link] : []);
+        if (preview.mode !== 'git' || preview.submission !== 'push' || preview.blocker || (preview.repositoryId && preview.repositoryId !== input.repositoryId))
+          throw new ValidationError('Execution settings do not authorize this Git delivery');
         if (!link?.workingBranch || link.workingBranch !== input.targetBranch) throw new ValidationError('Target must be the configured requirement branch');
         const [prior] = await tx.select().from(thinGitDeliveries).where(and(eq(thinGitDeliveries.projectId, project.id), eq(thinGitDeliveries.operationKey, input.operationKey)));
         if (prior) {
@@ -760,6 +816,8 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
           if (delivered.some(item => !covered.has(item.id))) throw new ConflictError('Review does not cover all Git deliveries', requirement.planRevision);
         } else if (required.some(item => !acceptedDependencies.some(edge => edge.dependsOnTaskId === item.id))) throw new ConflictError('Acceptance does not cover every completed requirement task', requirement.planRevision);
         const links = await tx.select().from(requirementRepositories).where(eq(requirementRepositories.requirementId, requirement.id)).for('share');
+        const preview = resolveExecution(task, requirement, links);
+        if (preview.blocker || preview.submission !== 'push') throw new ConflictError(preview.blocker ?? 'Integration requires push authorization', requirement.planRevision);
         const snapshots = await tx.select().from(workerAcceptanceSnapshots).where(eq(workerAcceptanceSnapshots.attemptId, acceptance.id)).for('share');
         if (!links.length || links.length !== snapshots.length) throw new ConflictError('Accepted repository snapshots are incomplete', requirement.planRevision);
         for (const candidate of candidates.slice(1)) {
@@ -773,7 +831,14 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
           const [repository] = await tx.select().from(repositories).where(and(eq(repositories.id, link.repositoryId), repositoryPredicate(authority))).for('share');
           const snapshot = snapshots.find(item => item.repositoryId === link.repositoryId);
           if (!repository || repository.status !== 'active' || !link.workingBranch || !link.baseBranch || link.workingBranch === link.baseBranch || !snapshot || snapshot.branch !== link.workingBranch || snapshot.repositoryIdentity !== gitRepositoryIdentity(repository)) throw new ConflictError('Accepted repository or branch configuration changed', requirement.planRevision);
-          sources.push({ repositoryId: repository.id, sourceBranch: snapshot.branch, sourceCommit: snapshot.commit, targetBranch: link.baseBranch, repository });
+          const [prior] = await tx.select({ id: thinGitDeliveries.id, commit: thinGitDeliveries.proposedHead })
+            .from(thinGitDeliveries).innerJoin(workerAttempts, eq(workerAttempts.id, thinGitDeliveries.attemptId))
+            .where(and(eq(workerAttempts.taskId, task.id), eq(thinGitDeliveries.purpose, 'integration'),
+              eq(thinGitDeliveries.repositoryId, repository.id), eq(thinGitDeliveries.acceptanceAttemptId, acceptance.id),
+              eq(thinGitDeliveries.sourceBranch, snapshot.branch), eq(thinGitDeliveries.acceptedCommit, snapshot.commit),
+              eq(thinGitDeliveries.targetBranch, link.baseBranch), eq(thinGitDeliveries.state, 'confirmed')))
+            .orderBy(desc(thinGitDeliveries.updatedAt)).limit(1);
+          sources.push({ confirmed: prior ?? null, repositoryId: repository.id, sourceBranch: snapshot.branch, sourceCommit: snapshot.commit, targetBranch: link.baseBranch, repository });
         }
         const [live] = await tx.select({ id: workerAttempts.id }).from(workerAttempts).where(and(eq(workerAttempts.id, attempt.id), sql`${workerAttempts.expiresAt} > clock_timestamp()`));
         if (!live) throw new ConflictError('Integration attempt expired', requirement.planRevision);
@@ -783,9 +848,13 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
       for (const source of before.sources) {
         const head = await readTrustedBranchHead(source.repository, source.sourceBranch, { fetch: options.forgeFetch });
         if (head.commit !== source.sourceCommit) throw new ConflictError('Requirement branch changed after acceptance', before.planRevision);
+        if (source.confirmed) {
+          await verifyTrustedGitAncestry(source.repository, source.sourceCommit, source.confirmed.commit, { fetch: options.forgeFetch });
+          await readTrustedDirectMerge(source.repository, source.targetBranch, source.confirmed.commit, { fetch: options.forgeFetch });
+        }
       }
       const after = await inspect();
-      const fingerprint = (value: typeof before) => canonical({ acceptanceTaskId: value.acceptanceTaskId, acceptanceAttemptId: value.acceptanceAttemptId, planRevision: value.planRevision, sources: value.sources.map(source => ({ repositoryId: source.repositoryId, sourceBranch: source.sourceBranch, sourceCommit: source.sourceCommit, targetBranch: source.targetBranch, repositoryIdentity: gitRepositoryIdentity(source.repository) })).sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)) });
+      const fingerprint = (value: typeof before) => canonical({ acceptanceTaskId: value.acceptanceTaskId, acceptanceAttemptId: value.acceptanceAttemptId, planRevision: value.planRevision, sources: value.sources.map(source => ({ confirmed: source.confirmed, repositoryId: source.repositoryId, sourceBranch: source.sourceBranch, sourceCommit: source.sourceCommit, targetBranch: source.targetBranch, repositoryIdentity: gitRepositoryIdentity(source.repository) })).sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)) });
       if (fingerprint(before) !== fingerprint(after)) throw new ConflictError('Integration inputs changed during verification', after.planRevision);
       return { ...after, sources: after.sources.map(({ repository: _repository, ...source }) => source) };
     },
@@ -834,8 +903,8 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const [requirement] = await tx.select().from(requirements).where(eq(requirements.id, existing.requirementId)).for('update');
         const [task] = await tx.select().from(tasks).where(eq(tasks.id, existing.taskId)).for('update');
         const [attempt] = await tx.select().from(workerAttempts).where(and(eq(workerAttempts.id, existing.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).for('update');
-        if (!attempt || !requirement || !task || task.status !== 'in_progress' || !task.tags?.includes('worker:acceptance') || requirement.planRevision !== attempt.planRevision || !['approved', 'in_progress'].includes(requirement.status)) throw new ConflictError('Acceptance attempt or plan changed', requirement?.planRevision ?? 0);
-        const inputs = await acceptanceInputs(tx, authority, task.id, attempt.planRevision);
+        if (!attempt || !requirement || !task || task.status !== 'in_progress' || !task.tags?.some(tag => ['worker:acceptance', 'worker:collect'].includes(tag)) || requirement.planRevision !== attempt.planRevision || !['approved', 'in_progress'].includes(requirement.status)) throw new ConflictError('Acceptance attempt or plan changed', requirement?.planRevision ?? 0);
+        const inputs = task.tags?.includes('worker:collect') ? await verifyCollection(tx, authority, task, attempt) : await acceptanceInputs(tx, authority, task.id, attempt.planRevision);
         if (task.review) {
           const state = await reviewState(tx, task, authority);
           if (!state.ready || state.inputs.some(item => !inputs.some(i => i.taskId === item.taskId && i.outputId === item.outputId)))
@@ -912,8 +981,9 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const acceptance = selected.tasks.filter(item => item.review?.kind === 'agent' || (!item.review && item.tags?.includes('worker:acceptance')));
         if (acceptance.some(item => !blockersOf(item).size)) throw new ValidationError('Acceptance requires blocking inputs');
         const integrations = selected.tasks.filter(item => item.tags?.includes('worker:integration'));
-        const linkedRepositories = await tx.select({ id: requirementRepositories.id }).from(requirementRepositories).where(eq(requirementRepositories.requirementId, requirement.id)).limit(1);
-        if (linkedRepositories.length ? integrations.length !== 1 : integrations.length !== 0) throw new ValidationError('Code plans require one version integration task; non-code plans require none');
+        const linkedRepositories = await tx.select().from(requirementRepositories).where(eq(requirementRepositories.requirementId, requirement.id));
+        if (integrations.length > 1 || (integrations.length && (!linkedRepositories.length || linkedRepositories.some(link => !link.workingBranch || !link.baseBranch || link.workingBranch === link.baseBranch))))
+          throw new ValidationError('Optional integration requires distinct configured source and target branches');
         const integration = integrations[0];
         if (integration) {
           const reviews = acceptance.filter(item => blockersOf(integration).has(item.key));
@@ -958,9 +1028,10 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const [requirement] = await tx.select().from(requirements).where(eq(requirements.id, existing.requirementId)).for('update');
         const [task] = await tx.select().from(tasks).where(eq(tasks.id, existing.taskId)).for('update');
         const [attempt] = await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId)).for('update');
-        const result = { checks: input.checks, targets: input.targets, outcome: input.outcome, summary: safeText(input.summary, 4000), outputId: input.outputId ?? null, acceptanceDecision: input.acceptanceDecision ?? null };
+        const inlineDigest = input.inlineResult ? digest(canonical(input.inlineResult)) : null;
+        const result = { inputIds: attempt?.result?.inputIds, inlineDigest, checks: input.checks, targets: input.targets, outcome: input.outcome, summary: safeText(input.summary, 4000), outputId: input.outputId ?? null, acceptanceDecision: input.acceptanceDecision ?? null };
         if (attempt?.status !== 'running') {
-          if ((attempt?.status !== 'resolved' || attempt.result?.acceptanceDecision === 'changes_requested') && attempt?.resultKey === input.resultKey && canonical(attempt.result?.checks) === canonical(input.checks) && canonical(attempt.result?.targets) === canonical(input.targets) && attempt.result?.outcome === result.outcome && attempt.result?.summary === result.summary && attempt.result?.outputId === result.outputId && (attempt.result?.acceptanceDecision ?? null) === result.acceptanceDecision) return { attempt: publicAttempt(attempt), task };
+          if ((attempt?.status !== 'resolved' || attempt.result?.acceptanceDecision === 'changes_requested') && attempt?.resultKey === input.resultKey && canonical(attempt.result?.checks) === canonical(input.checks) && canonical(attempt.result?.targets) === canonical(input.targets) && attempt.result?.outcome === result.outcome && attempt.result?.summary === result.summary && (inlineDigest ? attempt.result?.inlineDigest === inlineDigest : attempt.result?.outputId === result.outputId) && (attempt.result?.acceptanceDecision ?? null) === result.acceptanceDecision) return { attempt: publicAttempt(attempt), task };
           throw new ConflictError('Attempt already has a different result', 0);
         }
         if (!requirement || !task || task.status !== 'in_progress' || task.requirementId !== requirement.id || requirement.planRevision !== attempt.planRevision || !['approved', 'in_progress'].includes(requirement.status)) throw new ConflictError('Task or plan changed', requirement?.planRevision ?? 0);
@@ -982,10 +1053,9 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
             const snapshot = snapshots.find(item => item.repositoryId === source.repositoryId);
             if (!repository || repository.status !== 'active' || !snapshot || snapshot.commit !== source.sourceCommit || snapshot.branch !== source.sourceBranch || snapshot.repositoryIdentity !== gitRepositoryIdentity(repository)) throw new ConflictError('Accepted repository snapshot changed', requirement.planRevision);
           }
-          const deliveries = await tx.select().from(thinGitDeliveries).where(and(eq(thinGitDeliveries.attemptId, attempt.id), eq(thinGitDeliveries.purpose, 'integration'), eq(thinGitDeliveries.state, 'confirmed'))).for('share');
           if (links.length !== integration.sources.length || links.some(link => {
             const source = integration.sources.find(item => item.repositoryId === link.repositoryId);
-            return !source || link.workingBranch !== source.sourceBranch || link.baseBranch !== source.targetBranch || !deliveries.some(delivery => delivery.repositoryId === source.repositoryId && delivery.targetBranch === source.targetBranch && delivery.sourceBranch === source.sourceBranch && delivery.acceptedCommit === source.sourceCommit && delivery.acceptanceAttemptId === integration.acceptanceAttemptId);
+            return !source || link.workingBranch !== source.sourceBranch || link.baseBranch !== source.targetBranch || !source.confirmed;
           })) throw new ConflictError('Every accepted repository requires a confirmed version delivery', requirement.planRevision);
         }
         if (input.outcome === 'done') {
@@ -996,8 +1066,10 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         if (blocked) throw new ConflictError('Task dependencies changed', requirement.planRevision);
         if ((input.outcome === 'done' || (task.review && input.acceptanceDecision)) && task.tags?.includes('worker:acceptance')) {
           if (input.outcome === 'done' && input.acceptanceDecision !== 'accept') throw new ValidationError('Acceptance requires an explicit decision');
-          await acceptanceInputs(tx, authority, task.id, attempt.planRevision);
-          const links = await tx.select().from(requirementRepositories).where(eq(requirementRepositories.requirementId, requirement.id)).for('share');
+          const evidence = await acceptanceInputs(tx, authority, task.id, attempt.planRevision);
+          if (attempt.result?.inputIds && canonical(attempt.result.inputIds) !== canonical(evidence.map(item => item.outputId).sort()))
+            throw new ConflictError('Acceptance inputs changed after acquisition', requirement.planRevision);
+          const links = evidence.every(item => 'inlineResult' in item) ? [] : await tx.select().from(requirementRepositories).where(eq(requirementRepositories.requirementId, requirement.id)).for('share');
           const snapshots = await tx.select().from(workerAcceptanceSnapshots).where(eq(workerAcceptanceSnapshots.attemptId, attempt.id)).for('share');
           if (links.length !== snapshots.length) throw new ConflictError('Acceptance requires a snapshot of every linked repository', requirement.planRevision);
           for (const link of links) {
@@ -1006,6 +1078,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
             if (!repository || repository.status !== 'active' || !link.workingBranch || !snapshot || snapshot.branch !== link.workingBranch || snapshot.repositoryIdentity !== gitRepositoryIdentity(repository)) throw new ConflictError('Acceptance repository snapshot changed', requirement.planRevision);
           }
         }
+        if (input.outcome === 'done' && task.tags?.includes('worker:collect')) await verifyCollection(tx, authority, task, attempt);
         if (input.outputId) {
           const [output] = await tx.select().from(workflowOutputs).where(and(eq(workflowOutputs.id, input.outputId!), eq(workflowOutputs.taskId, task.id), eq(workflowOutputs.requirementId, requirement.id))).for('share');
           if (!output || output.workerAttemptId !== attempt.id || output.planRevision !== attempt.planRevision || output.createdAt < attempt.createdAt || output.availability !== 'available' || output.type !== 'attachment' || !output.referenceId || !output.attachmentFileVersionId) throw new ValidationError('A current, available attempt attachment is required');
@@ -1017,6 +1090,19 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
             const verified = await attachmentStorage().getVerifiedObject(file.objectKey, { sha256: file.sha256, sizeBytes: file.sizeBytes });
             verified.body.destroy();
           } catch { throw new ValidationError('Output attachment could not be verified'); }
+        }
+        if (input.inlineResult) {
+          const context = await executionContext(tx, authority, task);
+          if (canonical(attempt.result?.inputIds ?? []) !== canonical(context.inputs.map(item => item.outputId).sort()))
+            throw new ConflictError('Upstream submissions changed during execution', task.version);
+          if (context.preview.blocker || context.preview.mode !== 'direct' || task.review) throw new ValidationError('Direct result requires a direct task');
+          const [output] = await tx.insert(workflowOutputs).values({ taskId: task.id, requirementId: requirement.id, workerAttemptId: attempt.id,
+            type: 'comment', workflowRevision: requirement.workflowRevision, planRevision: attempt.planRevision,
+            inlineResult: { ...input.inlineResult, inputs: context.inputs.map(item => item.outputId) },
+            summary: result.summary, createdBy: authority.actor.id, createdByType: authority.actor.type }).returning();
+          result.outputId = output!.id;
+          await tx.insert(activityLog).values({ entityType: 'task', entityId: task.id, action: 'submitted', actorId: authority.actor.id,
+            actorType: authority.actor.type, metadata: { outputId: output!.id, attemptId: attempt.id, version: task.version } });
         }
         const [completed] = await tx.update(workerAttempts).set({ status: input.outcome === 'done' ? 'completed' : 'attention', resultKey: input.resultKey, result, completedAt: sql`clock_timestamp()` }).where(and(eq(workerAttempts.id, attempt.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).returning();
         if (!completed) throw new ConflictError('Attempt expired', requirement.planRevision);

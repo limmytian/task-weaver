@@ -28,6 +28,7 @@ export const workflowOutputs = pgTable("workflow_outputs", {
   headCommit: text("head_commit"),
   gitBaseline: jsonb("git_baseline").$type<{ baseCommit: string; headCommit: string; comparisonCommit: string; repositoryKey: string; capturedAt: string }>(),
   summary: text("summary"),
+  inlineResult: jsonb("inline_result").$type<{ text?: string; url?: string; data?: unknown; inputs?: string[] }>(),
   availability: text("availability", { enum: ["available", "missing", "changed", "retired"] }).default("available").notNull(),
   verifiedAt: timestamp("verified_at", { withTimezone: true }),
   retainUntil: timestamp("retain_until", { withTimezone: true }),

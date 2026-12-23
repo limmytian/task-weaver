@@ -396,6 +396,14 @@ Optional `reason` is trimmed, must contain 1–2000 characters, and is saved as 
 
 CLI: `tw task update <id> --title "Revised title" --reason "Review feedback"`. For status transitions, use `tw task status <id> <status> --reason "Starting work"`; task field updates do not accept `--status`.
 
+### Execution and submission
+
+Project, requirement and task create/update and plan entries accept optional `execution`. The supported fields are `workspace` (direct, files, git), `repositoryId` (UUID), `branch`, `submission` (report, push), and `cleanup` (success, keep). Omission preserves settings during edits. An empty object clears overrides. Task detail returns `preview` and the 20 most recent `submissions`. Plan dry runs expose `execution[]` by task key. The same task fields are available through MCP task creation, reading and updates.
+
+A human may PATCH a task with `{"expectedVersion":1,"submit":{"text":"Checked","url":"https://example.test/review/1"}}`. Use `submit: {}` for no additional material, or pair `documentId` and `fileVersionId` for a current project attachment. Submit separately from field changes. Assigned human integration requires evidence and completed review inputs. Progress edits remain independent.
+
+Worker result requests can send `inlineResult` with bounded text, optional HTTP(S) URL and structured JSON data for direct tasks. Repeat the same result key and content after a lost response. A conflicting replay is rejected. Use blocking dependencies on `worker:collect`, `worker:acceptance` and optional `worker:integration` tasks to bind versions and decisions.
+
 ### Change Task Status
 
 ```

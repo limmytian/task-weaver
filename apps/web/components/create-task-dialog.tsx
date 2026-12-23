@@ -1,5 +1,6 @@
 "use client";
 
+import { Examples, ExecutionFields, type Execution } from "./execution-fields";
 import { useState, useEffect } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/trpc/client";
@@ -24,9 +25,7 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { RequirementPicker } from "@/components/requirement-picker";
 
-function defaultTaskDate() {
-  return new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
-}
+
 
 export function CreateTaskDialog({
   projectId,
@@ -49,7 +48,8 @@ export function CreateTaskDialog({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (defaultRequirementId) setRequirementId(defaultRequirementId);
   }, [defaultRequirementId]);
-  const [expectedAt, setExpectedAt] = useState(defaultTaskDate);
+  const [execution, setExecution] = useState<Execution>({});
+  const [expectedAt, setExpectedAt] = useState("");
   const utils = trpc.useUtils();
 
   const defaultReq = defaultRequirementId ?? "";
@@ -59,7 +59,8 @@ export function CreateTaskDialog({
     setDescription("");
     setPriority("medium");
     setRequirementId(defaultReq);
-    setExpectedAt(defaultTaskDate());
+    setExecution({});
+    setExpectedAt("");
     setSubmitAttempted(false);
   };
 
@@ -68,11 +69,10 @@ export function CreateTaskDialog({
     description.trim().length > 0 ||
     priority !== "medium" ||
     requirementId !== defaultReq ||
-    expectedAt !== defaultTaskDate();
+    Object.keys(execution).length > 0 || !!expectedAt;
   const titleError = submitAttempted && !title.trim() ? "Task title is required." : null;
   const requirementError =
     submitAttempted && !requirementId ? "Choose a requirement before creating the task." : null;
-  const expectedError = submitAttempted && !expectedAt ? "Expected deadline is required." : null;
 
   const createTask = trpc.task.create.useMutation({
     onSuccess: () => {
@@ -81,6 +81,7 @@ export function CreateTaskDialog({
       utils.task.boardColumns.invalidate({ projectId });
       utils.task.boardColumn.invalidate({ projectId });
       utils.task.list.invalidate();
+      utils.requirement.get.invalidate();
       utils.requirement.list.invalidate({ projectId });
       utils.requirement.listSummary.invalidate({ projectId });
       utils.task.gantt.invalidate({ projectId });
@@ -94,7 +95,6 @@ export function CreateTaskDialog({
   const canSubmit =
     title.trim().length > 0 &&
     Boolean(requirementId) &&
-    Boolean(expectedAt) &&
     !createTask.isPending;
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -109,14 +109,15 @@ export function CreateTaskDialog({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitAttempted(true);
-    if (!title.trim() || !requirementId || !expectedAt) return;
+    if (!title.trim() || !requirementId) return;
     createTask.mutate({
       projectId,
       requirementId,
       title: title.trim(),
       description: description.trim() || undefined,
       priority: priority as "low" | "medium" | "high" | "urgent",
-      expectedAt: new Date(expectedAt),
+      execution: Object.keys(execution).length ? execution : undefined,
+      expectedAt: expectedAt ? new Date(expectedAt + "T00:00:00") : undefined,
     });
   };
 
@@ -165,6 +166,9 @@ export function CreateTaskDialog({
                 onChange={(e) => setDescription(e.target.value)}
                 rows={3}
               />
+              <Examples onPick={text => setDescription(current => [current, text].filter(Boolean).join("\n"))} />
+              <details className="space-y-3"><summary className="cursor-pointer text-sm">Advanced options</summary>
+              <ExecutionFields value={execution} onChange={setExecution} />
               <Select value={priority} onValueChange={setPriority}>
                 <SelectTrigger>
                   <SelectValue placeholder="Priority" />
@@ -178,19 +182,15 @@ export function CreateTaskDialog({
               </Select>
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                  Expected Deadline <span className="text-destructive">*</span>
+                  Expected Deadline
                 </label>
                 <Input
                   type="date"
                   value={expectedAt}
                   onChange={(e) => setExpectedAt(e.target.value)}
-                  aria-invalid={Boolean(expectedError)}
-                  required
                 />
-                {expectedError && (
-                  <p className="mt-1 text-xs text-destructive">{expectedError}</p>
-                )}
               </div>
+              </details>
             </div>
             <DialogFooter className="mt-6">
               <Button

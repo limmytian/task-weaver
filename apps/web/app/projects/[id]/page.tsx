@@ -27,7 +27,6 @@ import {
   GitBranch,
   Bot,
 } from "lucide-react";
-import { toast } from "sonner";
 import { trpc } from "@/trpc/client";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -740,6 +739,7 @@ function ProjectSettings({
     name: string;
     description: string | null;
     status: "active" | "archived";
+    execution?: import("@task-weaver/contracts").Execution | null;
     defaultWorkflow?: unknown;
   };
 }) {
@@ -811,7 +811,7 @@ function ProjectSettings({
         </CardContent>
       </Card>
 
-      <ProjectWorkflowSettings projectId={project.id} defaultWorkflow={project.defaultWorkflow} />
+      <ProjectWorkflowSettings execution={project.execution} projectId={project.id} defaultWorkflow={project.defaultWorkflow} />
 
       <ProjectStatusAction {...project} />
     </div>

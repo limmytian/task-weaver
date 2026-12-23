@@ -1,3 +1,4 @@
+import type { Execution } from "@task-weaver/contracts";
 import { boolean, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import {
   actorTypeEnum,
@@ -17,6 +18,8 @@ export const requirements = pgTable(
       .notNull(),
     title: text("title").notNull(),
     description: text("description"),
+    execution: jsonb("execution").$type<Execution>(),
+    executionDefaults: jsonb("execution_defaults").$type<Execution>(),
     status: requirementStatusEnum("status").default("draft").notNull(),
     priority: requirementPriorityEnum("priority").default("medium").notNull(),
     modelTier: modelTierEnum("model_tier").default("standard").notNull(),

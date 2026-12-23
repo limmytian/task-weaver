@@ -1,3 +1,4 @@
+import { executionSchema, submissionSchema } from "@task-weaver/contracts"
 import { reviewConfigSchema, reviewDecisionSchema, updateTaskSchema } from '@task-weaver/contracts'
 import { Command, Option } from 'commander'
 import * as readline from 'readline/promises'
@@ -118,6 +119,16 @@ export function registerTasks(program: Command): void {
 
 
 
+  task.command('submit <id>')
+    .description('submit a result and complete a human task')
+    .requiredOption('--version <number>', 'current task version')
+    .option('--text <text>').option('--url <url>').option('--document <id>').option('--file-version <id>').option('--json')
+    .action(async (id, opts) => {
+      const submit = submissionSchema.parse({ text: opts.text, url: opts.url, documentId: opts.document, fileVersionId: opts.fileVersion })
+      const data = await patch(`/api/v1/tasks/${id}`, { submit, expectedVersion: Number(opts.version) })
+      printJson(data)
+    })
+
   task
     .command('review <id>')
     .description('inspect a review, configure a pending task, or submit an explicit human decision')
@@ -155,7 +166,9 @@ export function registerTasks(program: Command): void {
     .option('--project <id>', 'project ID')
     .option('--req <requirementId>', 'requirement ID (required for project tasks)')
     .option('--personal', 'create a personal task for the current actor')
+    .option('--role <role>', 'collect, acceptance or integration for an ordinary dependent task')
     .requiredOption('--title <title>', 'task title')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'task description')
     .option('--priority <priority>', 'low|medium|high|urgent (default: medium)')
     .option('--assignee <id>', 'assignee ID')
@@ -170,10 +183,13 @@ export function registerTasks(program: Command): void {
       if (!opts.personal && (!opts.project || !opts.req)) {
         throw new Error('Project tasks require --project and --req. Use --personal for personal tasks.')
       }
+      if (opts.role && !['collect', 'acceptance', 'integration'].includes(opts.role)) throw new Error('Choose collect, acceptance or integration')
       const body = {
+        tags: opts.role ? ['worker:' + opts.role] : undefined,
         requirementId: opts.req,
         title: opts.title,
         description: opts.description,
+        execution: opts.execution ? executionSchema.parse(JSON.parse(opts.execution)) : undefined,
         priority: opts.priority,
         assignee: opts.assignee,
         assigneeType: opts.assigneeType,
@@ -193,6 +209,7 @@ export function registerTasks(program: Command): void {
     .command('update <id>')
     .description('update task fields')
     .option('--title <title>', 'new title')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'new description')
     .option('--assignee <id>', 'new assignee')
     .option('--assignee-type <type>', 'human|agent')
@@ -208,7 +225,8 @@ export function registerTasks(program: Command): void {
       const body: Record<string, unknown> = {}
       if (opts.reason !== undefined) body.reason = opts.reason
       if (opts.title) body.title = opts.title
-      if (opts.description) body.description = opts.description
+      if (opts.description !== undefined) body.description = opts.description
+      if (opts.execution) body.execution = executionSchema.parse(JSON.parse(opts.execution))
       if (opts.assignee) body.assignee = opts.assignee
       if (opts.assigneeType) body.assigneeType = opts.assigneeType
       if (opts.priority) body.priority = opts.priority

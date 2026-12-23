@@ -30,6 +30,7 @@ export async function createProject(
     .values({
       name: input.name,
       description: input.description,
+      execution: input.execution,
       createdBy: actor.id,
     })
     .returning();

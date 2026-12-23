@@ -1,3 +1,4 @@
+import { executionSchema } from "./execution";
 import { z } from "zod";
 import { docTypeSchema } from "./documents";
 import {
@@ -100,6 +101,7 @@ export const planTaskSchema = z.object({
   existingId: z.string().uuid().optional(),
   title: z.string().min(1).max(500).optional(),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: taskStatusSchema.default("todo"),
   priority: taskPrioritySchema.default("medium"),
   assignee: z.string().optional(),
@@ -136,6 +138,7 @@ export const planRequirementSchema = z.object({
   existingId: z.string().uuid().optional(),
   title: z.string().min(1).max(500).optional(),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: requirementStatusSchema.default("draft"),
   priority: requirementPrioritySchema.default("medium"),
   modelTier: modelTierSchema.default("standard"),

@@ -1,5 +1,6 @@
 "use client";
 
+import { ExecutionFields, Preview } from "@/components/execution-fields";
 import { use, useState } from "react";
 import Link from "next/link";
 import { stagedPlanSchema, planSchema, planRequirementSchema, planTaskSchema, type PlanInput } from "@task-weaver/contracts";
@@ -86,6 +87,21 @@ function PlanEditor({ projectId, draftId, initialPlan, initialRevision, canWrite
       {!req.existingId && <label className="block text-sm">Description<Textarea value={req.description ?? ""} onChange={e => change(p => { p.requirements[ri]!.description = e.target.value; })} /></label>}
       <h3 className="font-medium">Tasks</h3><ul className="space-y-3">{req.tasks.map((task, ti) => <li key={task.key} className="min-w-0 space-y-2 rounded bg-muted/40 p-3"><div className="flex flex-wrap items-center gap-2"><strong>{task.existingId ? "Reused task" : "New task"}</strong><code className="break-all text-xs">{task.key}</code><Button size="sm" variant="outline" onClick={() => change(p => { p.requirements[ri]!.tasks.splice(ti, 1); })}>Remove from draft</Button></div>
         <label className="block text-sm">Title<Input disabled={Boolean(task.existingId)} value={task.title ?? ""} onChange={e => change(p => { p.requirements[ri]!.tasks[ti]!.title = e.target.value; })} /></label>
+        {!task.existingId && <details><summary>Execution overrides</summary>
+          <label className="block text-sm">Task role
+            <select className="m-2 rounded border bg-background p-2"
+              value={task.tags?.find(tag => ["worker:integration", "worker:acceptance", "worker:collect"].includes(tag)) ?? ""}
+              onChange={e => change(p => {
+                const item = p.requirements[ri]!.tasks[ti]!;
+                item.tags = (item.tags ?? []).filter(tag => !["worker:integration", "worker:acceptance", "worker:collect"].includes(tag));
+                if (e.target.value) item.tags.push(e.target.value);
+              })}>
+              <option value="">Ordinary work</option><option value="worker:collect">Collect submissions</option><option value="worker:acceptance">Verify inputs</option>
+              <option value="worker:integration">Integrate accepted versions</option>
+            </select>
+          </label>
+          {task.tags?.includes("worker:integration") && <p className="text-sm">Assign an integrator and add blocking review inputs. Agent integration uses the accepted working branches and their configured base branches.</p>}
+          <ExecutionFields value={task.execution ?? {}} onChange={value => change(p => { p.requirements[ri]!.tasks[ti]!.execution = value; })} /></details>}
         {task.existingId && <p className="break-all text-xs">Existing ID: {task.existingId}</p>}
         {!task.existingId && <label className="block text-sm">Description<Textarea value={task.description ?? ""} onChange={e => change(p => { p.requirements[ri]!.tasks[ti]!.description = e.target.value; })} /></label>}
         {!task.existingId && <div className="flex flex-wrap gap-3"><label className="text-sm">Priority<select className="ml-2 rounded border bg-background p-2" value={task.priority} onChange={e => change(p => { p.requirements[ri]!.tasks[ti]!.priority = e.target.value as typeof task.priority; })}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="urgent">Urgent</option></select></label><label className="text-sm">Assignee ID<Input value={task.assignee ?? ""} onChange={e => change(p => { const item = p.requirements[ri]!.tasks[ti]!; item.assignee = e.target.value || undefined; if (!e.target.value) item.assigneeType = undefined; })} /></label><label className="text-sm">Assignee type<select className="ml-2 rounded border bg-background p-2" value={task.assigneeType ?? ""} onChange={e => change(p => { p.requirements[ri]!.tasks[ti]!.assigneeType = (e.target.value || undefined) as typeof task.assigneeType; })}><option value="">Unassigned</option><option value="human">Human</option><option value="agent">Agent</option></select></label></div>}
@@ -99,6 +115,7 @@ function PlanEditor({ projectId, draftId, initialPlan, initialRevision, canWrite
     {review?.ok && review.revision === revision && <section className="space-y-3 rounded border p-4"><h2 className="font-semibold">Review impact</h2><p>Requirements: {review.result.summary.requirements.create} new, {review.result.summary.requirements.reuse} reused. Tasks: {review.result.summary.tasks.create} new, {review.result.summary.tasks.reuse} reused. Dependencies: {review.result.summary.requirementDependencies + review.result.summary.taskDependencies}.</p><p>New requirements remain draft. Adding work to an existing requirement can change its execution state and invalidate active runs.</p>
       <h3 className="font-medium">Requirements and workflow</h3><ul className="list-inside list-disc">{review.result.refs.requirements.map(ref => <li key={ref.key}>{ref.title ?? ref.key} · {ref.existing ? "reuse" : "create"}{review.result.workflows?.find(workflow => workflow.key === ref.key) ? ` · workflow source: ${review.result.workflows.find(workflow => workflow.key === ref.key)!.source}` : ""}</li>)}</ul>
       <h3 className="font-medium">Tasks</h3><ul className="list-inside list-disc">{review.result.refs.tasks.map(ref => <li key={ref.key}>{ref.title ?? ref.key} · {ref.existing ? "reuse" : "create"}</li>)}</ul>
+      {review.result.execution?.map(item => <Preview key={item.key} label={item.key} preview={item.preview} />)}
       <p>Documents: {review.result.summary.documents.create} new, {review.result.summary.documents.reuse} reused. Links: {review.result.summary.documentLinks + review.result.summary.documentRequirementLinks + review.result.summary.documentTaskLinks}. Comments: {review.result.summary.taskComments}; notes: {review.result.summary.taskNotes}.</p>{review.result.warnings.map(warning => <p key={warning} role="alert">{warning}</p>)}<Button disabled={busy || dirty} onClick={applyDraft}>Apply reviewed plan</Button></section>}
   </fieldset></div>;
 }

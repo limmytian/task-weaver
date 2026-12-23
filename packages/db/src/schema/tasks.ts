@@ -1,3 +1,4 @@
+import type { Execution } from "@task-weaver/contracts";
 import {
   boolean,
   index,
@@ -49,6 +50,7 @@ export const tasks = pgTable(
       .references(() => executionSlices.id, { onDelete: "set null" }),
     title: text("title").notNull(),
     description: text("description"),
+    execution: jsonb("execution").$type<Execution>(),
     status: taskStatusEnum("status").default("todo").notNull(),
     priority: taskPriorityEnum("priority").default("medium").notNull(),
     assignee: text("assignee"),

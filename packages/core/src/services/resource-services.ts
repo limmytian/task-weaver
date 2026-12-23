@@ -142,6 +142,8 @@ function bindServices(context?: VerifiedRequestContext) {
           const call = [...args];
           call[0] = txDb;
           await authorizeOperation(txDb, authority, group, name, call, context);
+          const preferences = name === "createProject" ? call[1]?.execution : name === "updateProject" ? call[2]?.execution : undefined;
+          if (preferences?.repositoryId) await requireRepository(txDb, authority, preferences.repositoryId);
           if (actor.type === "agent" && group === "task" && ["updateTask", "updateTaskStatus", "deleteTask", "batchUpdateTasks"].includes(name)) {
             const ids: string[] = name === "batchUpdateTasks" ? call[1].updates.map((update: { id: string }) => update.id) : [call[1]];
             const projectRows = await tx.select({ id: projects.id, workerMode: projects.workerMode }).from(projects)
@@ -724,6 +726,7 @@ async function authorizeOperation(db: Database, authority: ResourceAuthority, gr
       const memory = await db.query.memories.findFirst({ where: eq(memories.id, id) });
       await checkMemoryEntity(db, authority, memory!);
     }
+    if (name === "updateTask" && call[2].submit?.documentId) await requireResource(db, authority, "document", call[2].submit.documentId);
     if (name === "updateTask") await checkTaskInput(db, authority, { ...call[2], id }, scope);
     if (name === "updateDocument" || name === "updateMemory") {
       const current = name === "updateDocument" ? await db.query.documents.findFirst({ where: eq(documents.id, id) }) : await db.query.memories.findFirst({ where: eq(memories.id, id) });

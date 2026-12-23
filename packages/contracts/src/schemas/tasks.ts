@@ -1,3 +1,4 @@
+import { executionSchema } from "./execution";
 import { z } from "zod";
 import { requirementLeaseFenceFields } from "./common";
 
@@ -22,6 +23,7 @@ const baseCreateTaskSchema = z.object({
   personalOwnerType: z.enum(["human", "agent"]).optional(),
   title: z.string().min(1).max(500),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: taskStatusSchema.default("todo"),
   priority: taskPrioritySchema.default("medium"),
   assignee: z.string().optional(),
@@ -86,11 +88,20 @@ export const reviewDecisionSchema = z.object({
   targets: z.array(z.string().uuid()).max(100).default([]),
 }).strict();
 
+export const submissionSchema = z.object({
+  text: z.string().trim().min(1).max(65536).optional(),
+  url: z.url({ protocol: /^https?$/ }).max(2048).optional(),
+  documentId: z.string().uuid().optional(),
+  fileVersionId: z.string().uuid().optional(),
+}).strict();
+
 export const updateTaskSchema = z.object({
+  submit: submissionSchema.optional(),
   review: reviewConfigSchema.optional(),
   title: z.string().min(1).max(500).optional(),
   reason: z.string().trim().min(1).max(2000).optional().describe("Audit reason for this update; not an entity field or execution input"),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   requirementId: z.string().uuid().optional(),
   executionSliceId: z.string().uuid().nullable().optional().refine(value => value == null, "Execution slices are retired; use task dependencies"),
   priority: taskPrioritySchema.optional(),

@@ -69,6 +69,8 @@ export async function createRequirement(
       projectId: input.projectId,
       title: input.title,
       description: input.description,
+      execution: input.execution,
+      executionDefaults: project.execution ?? {},
       status: input.status,
       priority: input.priority,
       modelTier: input.modelTier,

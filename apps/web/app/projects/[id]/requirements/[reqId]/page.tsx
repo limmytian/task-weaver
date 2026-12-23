@@ -1,5 +1,6 @@
 "use client";
 
+import { ExecutionEditor } from "@/components/execution-fields";
 import { use, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -362,6 +363,10 @@ export default function RequirementDetailPage({
             </div>
           ) : (
             <>
+              <details className="text-sm"><summary className="cursor-pointer">Execution overrides</summary>
+                <ExecutionEditor key={requirement.planRevision} value={requirement.execution}
+                  save={execution => updateReq.mutate({ id: reqId, data: { execution } })} />
+              </details>
               {/* Status & Priority controls */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
@@ -470,8 +475,12 @@ export default function RequirementDetailPage({
                 {new Date(requirement.createdAt).toLocaleString()}
               </div>
 
-              {/* Burndown Chart */}
-              <div id="workflow" className="scroll-mt-4"><RequirementWorkflowPanel requirement={requirement} /></div>
+              <div id="workflow" className="scroll-mt-4">
+                {requirement.workflowSource === "basic" && requirement.executionDefaults != null ?
+                  <details><summary className="cursor-pointer text-sm">Advanced workflow and recovery</summary>
+                    <RequirementWorkflowPanel requirement={requirement} />
+                  </details> : <RequirementWorkflowPanel requirement={requirement} />}
+              </div>
               <DeliveryInsights projectId={projectId} requirementId={reqId} />
               <details><summary className="cursor-pointer font-medium">Worker evidence and recovery</summary><ThinWorkerStatus projectId={projectId} requirementId={reqId} /></details>
               <RequirementPlanDraft projectId={projectId} requirementId={reqId} disabled={isCancelled || requirement.projectId !== projectId} />

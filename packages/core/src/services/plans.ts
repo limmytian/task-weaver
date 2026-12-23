@@ -1,3 +1,5 @@
+import { resolveExecution } from "@task-weaver/contracts";
+import { requirementRepositories } from "@task-weaver/db";
 import { reviewerFields, validateReview } from "./review-plan";
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, inArray, lte } from "drizzle-orm";
@@ -30,6 +32,7 @@ export interface PlanApplyRef {
 }
 
 export interface PlanApplyResult {
+  execution?: Array<{ key: string; preview: ReturnType<typeof resolveExecution> }>;
   workflows?: Array<{ key: string; source: string; workflow: RequirementWorkflow | null }>;
   dryRun: boolean;
   summary: {
@@ -110,7 +113,7 @@ export async function applyPlan(
       await validateReview(db, input.plan.projectId, task.review, blockers, task.tags);
     }
     if (!task.existingId && task.tags?.includes("worker:integration") &&
-      !requirement.tasks.some(item => blockers.includes(item.key) && (item.review?.kind === "agent" || (!item.review && item.tags?.includes("worker:acceptance")))))
+      !requirement.tasks.some(item => blockers.includes(item.key) && (item.review?.kind === "agent" || (task.assigneeType === "human" && task.assignee && item.review?.kind === "human") || (!item.review && item.tags?.includes("worker:acceptance")))))
       throw new ValidationError("Version integration must depend on acceptance with verified Git snapshots");
   }
   await validateSliceAssignments(db, input.plan, normalized, services);
@@ -127,6 +130,17 @@ export async function applyPlan(
     return { key: requirement.key, source: requirement.workflow || requirement.workflowPreset ? "explicit" : project?.defaultWorkflow ? "project" : "basic", workflow: requirement.workflow ?? (requirement.workflowPreset ? workflowFromPreset(requirement.workflowPreset) : project?.defaultWorkflow ? requirementWorkflowSchema.parse(project.defaultWorkflow) : BASIC_WORKFLOW) };
   }));
   dryRunResult.workflows = workflows;
+  dryRunResult.execution = [];
+  for (const req of input.plan.requirements) {
+    const existing = req.existingId ? await db.query.requirements.findFirst({ where: eq(requirements.id, req.existingId) }) : undefined;
+    const links = existing ? await db.query.requirementRepositories.findMany({ where: eq(requirementRepositories.requirementId, existing.id) }) : [];
+    const workflow = workflows.find(item => item.key === req.key)!;
+    const parent = existing ?? { ...req, workflow: workflow.workflow, workflowSource: workflow.source, executionDefaults: project?.execution ?? {} };
+    for (const item of req.tasks) {
+      const task = item.existingId ? await db.query.tasks.findFirst({ where: eq(tasks.id, item.existingId) }) : item;
+      if (task) dryRunResult.execution.push({ key: item.key, preview: resolveExecution(task, parent, links) });
+    }
+  }
   if (input.dryRun) return dryRunResult;
 
   const appliedRefs = await db.transaction(async (tx) => {
@@ -163,6 +177,7 @@ export async function applyPlan(
         modelTier: requirement.modelTier,
         tags: requirement.tags,
         branchName: requirement.branchName,
+        execution: requirement.execution,
         expectedAt: requirement.expectedAt,
         workflow: requirement.workflow,
         workflowPreset: requirement.workflowPreset,
@@ -188,6 +203,7 @@ export async function applyPlan(
         requestedModel: task.requestedModel,
         tags: task.tags,
         branchName: task.branchName,
+        execution: task.execution,
         expectedAt: task.expectedAt,
       }, actor);
       refs.tasks.set(task.key, created.id);
@@ -283,7 +299,7 @@ export async function applyPlan(
     return refs;
   });
 
-  return { ...buildResult(input.plan, normalized, appliedRefs, false), workflows };
+  return { ...buildResult(input.plan, normalized, appliedRefs, false), execution: dryRunResult.execution, workflows };
 }
 
 async function validateProject(db: Database, projectId: string) {
@@ -930,7 +946,7 @@ export async function validatePlanDraft(db: Database, projectId: string, draftId
 
 async function livePlanFingerprint(db: Database, projectId: string): Promise<string> {
   const [project, reqs, projectTasks, reqEdges, taskEdges, slices, claims, projectDocuments] = await Promise.all([
-    db.select({ defaultWorkflow: projects.defaultWorkflow, status: projects.status }).from(projects).where(eq(projects.id, projectId)),
+    db.select({ execution: projects.execution, defaultWorkflow: projects.defaultWorkflow, status: projects.status }).from(projects).where(eq(projects.id, projectId)),
     db.select({ id: requirements.id, revision: requirements.planRevision, status: requirements.status, leaseGeneration: requirements.leaseGeneration, workflowStateRevision: requirements.workflowStateRevision }).from(requirements).where(eq(requirements.projectId, projectId)).orderBy(requirements.id),
     db.select({ id: tasks.id, version: tasks.version, status: tasks.status, requirementId: tasks.requirementId }).from(tasks).where(eq(tasks.projectId, projectId)).orderBy(tasks.id),
     db.select({ id: requirementDependencies.id, from: requirementDependencies.requirementId, to: requirementDependencies.dependsOnRequirementId, type: requirementDependencies.type }).from(requirementDependencies).innerJoin(requirements, eq(requirementDependencies.requirementId, requirements.id)).where(eq(requirements.projectId, projectId)).orderBy(requirementDependencies.id),

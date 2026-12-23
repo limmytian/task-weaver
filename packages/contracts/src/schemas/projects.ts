@@ -1,3 +1,4 @@
+import { executionSchema } from "./execution";
 import { z } from "zod";
 import { requirementWorkflowSchema } from "./workflows";
 
@@ -6,6 +7,7 @@ export const projectStatusSchema = z.enum(["active", "archived"]);
 export const createProjectSchema = z.object({
   name: z.string().min(1).max(255),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
 });
 
 export const executorFallbackPolicySchema = z.object({
@@ -18,6 +20,7 @@ export const updateProjectSchema = z.object({
   expectedStatus: projectStatusSchema.optional(),
   name: z.string().min(1).max(255).optional(),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: projectStatusSchema.optional(),
   executorFallbackPolicy: executorFallbackPolicySchema.nullable().optional(),
   defaultWorkflow: requirementWorkflowSchema.nullable().optional(),

@@ -1,6 +1,31 @@
 # Requirement workflows
 
-A requirement owns delivery, acceptance, and integration. Tasks and execution slices describe execution units; finishing one does not independently accept or integrate the requirement.
+Create a project with a name and a requirement or task with a title in its parent. Dates stay empty until set. Use ordinary tasks for work, optional review nodes for decisions, and blocking dependencies for ordering. A status edit never submits evidence or initiates a merge.
+
+## Execution preferences
+
+Use the project settings panel or `--execution` on project, requirement and task create/update. The object replaces overrides at that level. Omit a key to restore inheritance for it, send `{}` to reset the level, or leave the whole field out to preserve existing settings. New requirements snapshot project preferences at creation. This includes drafts. Older plans keep their existing workspace behavior. Resolve each field in order from the task, requirement, compatible workflow, project snapshot and automatic behavior.
+
+```sh
+tw project update "$PROJECT" --execution '{"repositoryId":"00000000-0000-4000-8000-000000000001","branch":"dev","cleanup":"success"}'
+tw task create --project "$PROJECT" --req "$REQ" --title "Progress" --description "Write back a direct answer without Git"
+tw task update "$TASK" --execution '{"workspace":"files","cleanup":"keep"}'
+tw task update "$TASK" --execution '{"cleanup":"keep"}'
+tw task get "$TASK" --json
+tw task submit "$TASK" --version 1 --text "Reviewed the report"
+```
+
+The task preview and plan dry run show the selected resources, sources and blocking configuration. Descriptions remain editable. Common English and Chinese instructions select direct answers, file work, shared development or isolated work. For ambiguous wording use an explicit workspace. A description never grants access, creates a remote branch, or approves a merge. An independent branch must already exist and be linked with a distinct base branch. A configured project repository and development branch can supply a shared target at first Git acquisition. Missing or conflicting targets require correction before delivery.
+
+- `direct` runs in a transient read-only process environment. The answer is stored on a versioned output with its attempt and upstream IDs. No repository checkout, task directory or attachment is needed.
+- `files` uses a private attempt directory and publishes the report without loading Git. `git` isolates worktrees, uses signed-off commits and serializes writes by repository and branch. `submission: report` preserves the patch in the package for later collection. `push` uses the configured target and the worker's own authorization.
+- `cleanup: success` removes verified clean managed worktrees and known packaged files. Unknown files, pending changes, resumed workspaces, failed or uncertain attempts are retained. Use `keep` for inspection.
+- Use `tw task create --role collect` with blocking task dependencies to collect fixed versions. Previously confirmed commits are checked for ancestry and skipped. Review nodes can read inline results without a Git snapshot.
+- Add `--role integration` only for a distinct target. Assign a human to record the external result after review, or an authorized agent to integrate the verified source snapshots. Agent integration requires a blocking agent acceptance with Git snapshots. Human evidence is a declaration and does not certify remote ancestry. A retry rechecks the accepted source, permissions and confirmed target history. Inspect uncertain deliveries before retrying. Protected branch changes and production releases need separate authorization.
+
+## Existing requirement workflows
+
+Explicit requirement workflows remain available for projects that use staged delivery.
 
 ## Configuration and defaults
 

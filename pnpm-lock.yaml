@@ -338,6 +338,9 @@ importers:
 
   packages/db:
     dependencies:
+      '@task-weaver/contracts':
+        specifier: workspace:^
+        version: link:../contracts
       drizzle-orm:
         specifier: ^0.45.3
         version: 0.45.3(gel@2.2.0)(kysely@0.29.6)(postgres@3.4.8(patch_hash=7mot2dhgxake43anmbgfwovp2y))

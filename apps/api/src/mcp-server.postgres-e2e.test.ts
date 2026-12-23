@@ -59,7 +59,10 @@ test("MCP transports use live scoped authority and preserve collaboration guards
   const requirement = await success("tw_requirements_create", { projectId: f.project.id, title: "MCP requirement", status: "approved" });
   const task = await success("tw_tasks_create", { projectId: f.project.id, requirementId: requirement.id, title: "MCP task" });
   assert.equal((await success("tw_requirements_get", { id: requirement.id })).tasks, undefined);
-  assert.equal((await success("tw_tasks_get", { id: task.id })).comments, undefined);
+  const minimal = await success("tw_tasks_get", { id: task.id });
+  assert.equal(minimal.comments, undefined);
+  assert.equal(minimal.expectedAt, null);
+  assert.equal(minimal.preview.mode, "direct");
   assert.equal((await success("tw_tasks_list", { projectId: f.project.id })).meta.total, 1);
   const agent = await f.identity.createAgent(f.owner.headers, { displayName: "Competing MCP participant" });
   await f.identity.setMembership(f.owner.headers, f.project.id, agent.id, { role: "member", explicitPermissions: [] });

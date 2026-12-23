@@ -1,3 +1,4 @@
+import { executionSchema } from "@task-weaver/contracts"
 import { Command } from 'commander'
 import * as readline from 'readline/promises'
 import { readFileSync } from 'node:fs'
@@ -176,12 +177,14 @@ export function registerProjects(program: Command): void {
     .command('create')
     .description('create a new project')
     .requiredOption('--name <name>', 'project name')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'project description')
     .option('--json', 'output raw JSON')
     .action(async (opts) => {
       const data = await post('/api/v1/projects', {
         name: opts.name,
         description: opts.description,
+        execution: opts.execution ? executionSchema.parse(JSON.parse(opts.execution)) : undefined,
       })
       if (opts.json) return printJson(data)
       printKv(data as Record<string, unknown>)
@@ -193,6 +196,7 @@ export function registerProjects(program: Command): void {
     .option('--status <status>', 'active (restore) or archived (stop new work and retain history)')
     .option('--expected-status <status>', 'only change the observed project status')
     .option('--name <name>', 'new name')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'new description')
     .option('--default-workflow <preset>', 'default requirement workflow preset')
     .option('--default-workflow-file <path>', 'JSON default requirement workflow')
@@ -203,7 +207,8 @@ export function registerProjects(program: Command): void {
       if (opts.status) body.status = projectStatusSchema.parse(opts.status)
       if (opts.expectedStatus) body.expectedStatus = projectStatusSchema.parse(opts.expectedStatus)
       if (opts.name) body.name = opts.name
-      if (opts.description) body.description = opts.description
+      if (opts.description !== undefined) body.description = opts.description
+      if (opts.execution) body.execution = executionSchema.parse(JSON.parse(opts.execution))
       if ([opts.defaultWorkflow, opts.defaultWorkflowFile, opts.clearDefaultWorkflow].filter(Boolean).length > 1) {
         throw new Error('Choose one default workflow option')
       }

@@ -1,3 +1,4 @@
+import { executionSchema } from "./execution";
 import { z } from "zod";
 import { requirementWorkflowSchema, workflowPresetSchema } from "./workflows";
 import { requirementLeaseFenceFields } from "./common";
@@ -40,6 +41,7 @@ export const createRequirementSchema = z.object({
   projectId: z.string().uuid(),
   title: z.string().min(1).max(500),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: requirementStatusSchema.default("draft"),
   priority: requirementPrioritySchema.default("medium"),
   modelTier: modelTierSchema.default("standard"),
@@ -56,6 +58,7 @@ export const updateRequirementSchema = z.object({
   title: z.string().min(1).max(500).optional(),
   reason: z.string().trim().min(1).max(2000).optional().describe("Audit reason for this update; not an entity field or execution input"),
   description: z.string().optional(),
+  execution: executionSchema.optional(),
   status: requirementStatusSchema.optional(),
   priority: requirementPrioritySchema.optional(),
   modelTier: modelTierSchema.optional(),

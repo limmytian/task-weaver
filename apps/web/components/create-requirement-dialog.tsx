@@ -1,5 +1,6 @@
 "use client";
 
+import { Examples, ExecutionFields, type Execution } from "./execution-fields";
 import { useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/trpc/client";
@@ -25,9 +26,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { requirementWorkflowSchema, workflowFromPreset, workflowPresetSchema, BASIC_WORKFLOW, type RequirementWorkflow } from "@task-weaver/contracts";
 import { WorkflowEditor } from "@/components/workflow-editor";
 
-function defaultRequirementDate() {
-  return new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
-}
+
 
 export function CreateRequirementDialog({
   projectId,
@@ -44,7 +43,8 @@ export function CreateRequirementDialog({
   const [status, setStatus] = useState<string>("draft");
   const [workflowPreset, setWorkflowPreset] = useState<string>("project");
   const [customWorkflow, setCustomWorkflow] = useState<RequirementWorkflow>(BASIC_WORKFLOW);
-  const [expectedAt, setExpectedAt] = useState(defaultRequirementDate);
+  const [execution, setExecution] = useState<Execution>({});
+  const [expectedAt, setExpectedAt] = useState("");
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const utils = trpc.useUtils();
@@ -58,7 +58,8 @@ export function CreateRequirementDialog({
     setStatus("draft");
     setWorkflowPreset("project");
     setCustomWorkflow(BASIC_WORKFLOW);
-    setExpectedAt(defaultRequirementDate());
+    setExecution({});
+    setExpectedAt("");
     setSubmitAttempted(false);
   };
 
@@ -68,7 +69,7 @@ export function CreateRequirementDialog({
     priority !== "medium" ||
     status !== "draft" ||
     workflowPreset !== "project" ||
-    expectedAt !== defaultRequirementDate();
+    Object.keys(execution).length > 0 || !!expectedAt;
   const titleError = submitAttempted && !title.trim() ? "Requirement title is required." : null;
 
   const createReq = trpc.requirement.create.useMutation({
@@ -111,6 +112,7 @@ export function CreateRequirementDialog({
       description: description.trim() || undefined,
       priority: priority as "low" | "medium" | "high" | "critical",
       status: status as "draft" | "approved" | "in_progress" | "in_review" | "ready_to_merge" | "done",
+      execution: Object.keys(execution).length ? execution : undefined,
       expectedAt: expectedAt ? new Date(expectedAt + "T00:00:00") : undefined,
       workflow,
     });
@@ -149,6 +151,9 @@ export function CreateRequirementDialog({
                 onChange={(e) => setDescription(e.target.value)}
                 rows={4}
               />
+              <Examples onPick={text => setDescription(current => [current, text].filter(Boolean).join("\n"))} />
+              <details className="space-y-3"><summary className="cursor-pointer text-sm">Advanced options</summary>
+              <ExecutionFields value={execution} onChange={setExecution} />
               <div>
                 <label className="mb-1.5 block text-sm font-medium">Delivery workflow</label>
                 <Select value={workflowPreset} onValueChange={(preset) => { setWorkflowPreset(preset); if (preset === "custom") setCustomWorkflow(inheritedWorkflow.success ? inheritedWorkflow.data : BASIC_WORKFLOW); else if (preset !== "project") setCustomWorkflow(workflowFromPreset(workflowPresetSchema.parse(preset))); }}>
@@ -201,6 +206,7 @@ export function CreateRequirementDialog({
                   onChange={(e) => setExpectedAt(e.target.value)}
                 />
               </div>
+              </details>
             </div>
             <DialogFooter className="mt-6">
               <Button

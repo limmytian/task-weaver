@@ -1,5 +1,6 @@
 "use client";
 
+import { ExecutionEditor, Preview, SubmitResult } from "./execution-fields";
 import { ReviewPanel } from "./review-panel";
 import { WorkerQuota } from "./worker-quota";
 
@@ -348,9 +349,23 @@ export function TaskDetailSheet({
             <div className="rounded-lg border bg-muted/30 px-3 py-2.5 text-sm leading-relaxed whitespace-pre-wrap min-h-12">
               {task.description || <span className="text-muted-foreground italic">No description</span>}
             </div>
+            {task.preview && <Preview preview={task.preview}>
+              <ExecutionEditor key={task.version} value={task.execution} save={execution => updateTask.mutate({ id: task.id, data: { execution, expectedVersion: task.version } })} />
+            </Preview>}
+            {task.requirementId && !task.review && !task.tags?.includes("worker:acceptance") && !["done", "cancelled"].includes(task.status) &&
+              <SubmitResult onSubmit={submit => updateTask.mutate({ id: task.id, data: { submit, expectedVersion: task.version } })} />}
+            {task.submissions.map(output => <details key={output.id} className="rounded border p-2 text-sm">
+              <summary className="cursor-pointer">Submitted result · {output.type} · {output.availability}</summary>
+              <p className="break-all text-xs">Output {output.id} · plan {output.planRevision} · {output.workerAttemptId ?? "Human"}</p>
+              <p className="whitespace-pre-wrap break-words">{output.inlineResult?.text ?? output.summary}</p>
+              {output.inlineResult?.url && <a href={output.inlineResult.url} rel="noreferrer" target="_blank">{output.inlineResult.url}</a>}
+              {output.inlineResult?.data != null && <pre className="whitespace-pre-wrap">{JSON.stringify(output.inlineResult.data, null, 2)}</pre>}
+              {output.inlineResult?.inputs?.map(id => <p key={id} className="break-all text-xs">Input version {id}</p>)}
+              {output.attachmentFileVersionId && <p>File version {output.attachmentFileVersionId}</p>}
+            </details>)}
           </div>
 
-          {task.scope === "project" && (
+          {task.scope === "project" && (task.preview?.mode === "git" || task.repositories.length > 0) && (
             <TaskRepositoryScope
               taskId={task.id}
               requirementId={task.requirementId}

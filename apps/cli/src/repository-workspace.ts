@@ -898,3 +898,38 @@ export async function fetchThinVersionTarget(options: {
     entries: options.entries.map(item => item.repository.id === options.repositoryId ? { ...item, link: { ...item.link, workingBranch: options.targetBranch } } : item),
   })
 }
+
+/** Only discard this attempt's known files and clean, verified worktrees. */
+export async function cleanupThinWorkspace(config: Config, workspace: CompositeWorkspace, entries: RequirementRepositoryEntry[],
+  projectId: string, taskId: string, attemptId: string, confirmed: Map<string, string>) {
+  const root = join(homedir(), '.task-weaver', 'task-workspaces', projectId, taskId, attemptId)
+  if (workspace.rootPath !== root || await realpath(root) !== join(await realpath(homedir()), '.task-weaver', 'task-workspaces', projectId, taskId, attemptId)) return false
+  const allowed = new Set(['repository-manifest.json', 'result.md', 'decision.json', 'plan.json', 'artifacts', ...workspace.repositories.map(repo => repo.relativePath)])
+  for (const file of await readdir(root, { withFileTypes: true })) {
+    if (file.isSymbolicLink() || !allowed.has(file.name)) return false
+    if (file.name === 'artifacts') {
+      const artifacts = new Set(['task-delivery.json', ...workspace.repositories.map(repo => repo.repositoryId + '.patch')])
+      for (const item of await readdir(join(root, file.name), { withFileTypes: true })) if (!item.isFile() || !artifacts.has(item.name)) return false
+    } else if (!file.isFile() && !workspace.repositories.some(repo => repo.relativePath === file.name)) return false
+  }
+  for (const repo of workspace.repositories) {
+    const entry = entries.find(item => item.repository.id === repo.repositoryId)
+    if (!entry || repo.workingBranch !== `tw/task/${taskId}/${attemptId}` || repo.worktreePath !== join(root, repo.relativePath)) return false
+    const removed = await withRepositoryWorkspaceLock({ config, repository: entry.repository, operation: 'cleanup' }, async () => {
+      const credential = resolveRepositoryCredential(config, entry.repository, 'read')
+      const adapter = getGitProviderAdapter(entry.repository.provider)
+      const git = (args: string[]) => adapter.git(credential, args, repo.worktreePath)
+      const status = await git(['status', '--porcelain', '--ignored'])
+      const head = await git(['rev-parse', 'HEAD'])
+      const branch = await git(['symbolic-ref', '--short', 'HEAD'])
+      if (!status.ok || status.stdout.trim() || !head.ok || head.stdout.trim() !== (confirmed.get(repo.repositoryId) ?? repo.headCommit) ||
+          !branch.ok || branch.stdout.trim() !== repo.workingBranch) return false
+      const base = baseCheckoutPath(config, entry.repository)
+      if (!(await adapter.git(credential, ['worktree', 'remove', repo.worktreePath], base)).ok) return false
+      return (await adapter.git(credential, ['update-ref', '-d', 'refs/heads/' + repo.workingBranch, head.stdout.trim()], base)).ok
+    })
+    if (!removed) return false
+  }
+  await rm(root, { recursive: true })
+  return true
+}

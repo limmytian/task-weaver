@@ -369,6 +369,7 @@ interface GanttTask {
   startDate: string;
   endDate: string;
   estimated: boolean;
+  unscheduled?: boolean;
   progress: number;
   dependencies: { taskId: string; type: string }[];
 }
@@ -958,7 +959,7 @@ export function GanttChart({
                                         {task.estimated ? "Expected" : "End"}
                                       </span>
                                       <span>
-                                        {formatDateTime(
+                                        {task.unscheduled ? "No deadline" : formatDateTime(
                                           task.endDate,
                                           cfg.isSubDay,
                                         )}

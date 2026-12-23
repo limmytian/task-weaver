@@ -1,3 +1,6 @@
+import { assertReviews } from "./task-reviews";
+import { resolveExecution } from "@task-weaver/contracts";
+import { workflowOutputs, documents, documentFileVersions } from "@task-weaver/db";
 import { reviewFields, assertAcyclicEdge } from "./review-plan";
 import { guardProgress } from "./progress";
 import { ProgressConflictError } from "@task-weaver/contracts";
@@ -72,7 +75,7 @@ export async function createTask(
   actor: Actor,
 ) {
   const taskScope = input.scope ?? "project";
-  const expectedAt = input.expectedAt ?? new Date(Date.now() + 7 * 86_400_000);
+  const expectedAt = input.expectedAt;
   if (taskScope === "project" && (!input.projectId || !input.requirementId)) {
     throw new ValidationError("Project tasks require projectId and requirementId");
   }
@@ -114,6 +117,7 @@ export async function createTask(
         requestedModel: input.requestedModel,
         tags: input.tags,
         branchName: input.branchName,
+        execution: input.execution,
         expectedAt,
         createdBy: actor.id,
       })
@@ -178,7 +182,17 @@ export async function getTaskDetail(db: Database, id: string) {
     },
   });
   if (!task) throw new NotFoundError("Task not found");
-  return task;
+  const reviewInputs = task.tags?.includes("worker:acceptance") ? task.dependencies.filter(edge => edge.type === "blocks") : [];
+  const inlineOnly = reviewInputs.length > 0 && (await Promise.all(reviewInputs.map(async edge => {
+    const latest = await db.query.workflowOutputs.findFirst({ where: eq(workflowOutputs.taskId, edge.dependsOnTaskId),
+      columns: { type: true, inlineResult: true }, orderBy: (o, { desc }) => [desc(o.createdAt), desc(o.id)] });
+    return latest?.type === "comment" && !!latest.inlineResult;
+  }))).every(Boolean);
+  const links = task.requirement && !inlineOnly ? await db.query.requirementRepositories.findMany({ where: eq(requirementRepositories.requirementId, task.requirement.id) }) : [];
+  const submissions = await db.query.workflowOutputs.findMany({ where: eq(workflowOutputs.taskId, id),
+    columns: { id: true, inlineResult: true, workerAttemptId: true, summary: true, createdAt: true, type: true, availability: true, attachmentFileVersionId: true, referenceId: true, planRevision: true },
+    orderBy: (o, { desc }) => [desc(o.createdAt)], limit: 20 });
+  return { ...task, submissions, preview: task.requirement ? resolveExecution(task, task.requirement, links) : null };
 }
 
 const TERMINAL_TASK_STATUSES = ["done", "cancelled"] as const;
@@ -432,7 +446,45 @@ export async function updateTask(
 ) {
   const task = await getTask(db, id);
 
-  const { expectedVersion, reason, ...fields } = input;
+  const { expectedVersion, reason, submit, ...fields } = input;
+  if (submit) {
+    if (actor.type !== "human" || !task.requirementId || task.review || task.tags?.includes("worker:acceptance") ||
+        expectedVersion === undefined || Object.keys(fields).length || task.status === "done")
+      throw new ValidationError("Submit a pending ordinary task separately with its current version");
+    const requirement = await db.query.requirements.findFirst({ where: eq(requirements.id, task.requirementId) });
+    if (!requirement) throw new NotFoundError("Requirement not found");
+    const inputs: string[] = [];
+    if (task.tags?.includes("worker:integration")) {
+      if (task.assignee !== actor.id || task.assigneeType !== "human" || (!submit.text && !submit.url && !submit.documentId))
+        throw new ValidationError("The assigned integrator must supply evidence");
+      await assertReviews(db, id);
+      const dependencies = await db.select({ task: tasks }).from(taskDependencies).innerJoin(tasks, eq(tasks.id, taskDependencies.dependsOnTaskId))
+        .where(and(eq(taskDependencies.taskId, id), eq(taskDependencies.type, "blocks"))).for("share");
+      if (dependencies.some(({ task }) => task.status !== "done" || task.requirementId !== requirement.id) ||
+          !dependencies.some(({ task }) => task.review || task.tags?.includes("worker:acceptance")))
+        throw new ValidationError("Integration requires completed review inputs from this requirement");
+      for (const { task: input } of dependencies) {
+        const output = await db.query.workflowOutputs.findFirst({ where: eq(workflowOutputs.taskId, input.id),
+          orderBy: (o, { desc }) => [desc(o.createdAt), desc(o.id)] });
+        if (output && output.availability !== "available") throw new ValidationError("Integration input is unavailable");
+        if (output) inputs.push(output.id);
+      }
+    }
+    if (submit.documentId || submit.fileVersionId) {
+      const [file] = await db.select().from(documentFileVersions).innerJoin(documents, eq(documents.currentFileVersionId, documentFileVersions.id))
+        .where(and(eq(documents.projectId, requirement.projectId), eq(documents.id, submit.documentId ?? id), eq(documentFileVersions.id, submit.fileVersionId ?? id),
+          eq(documentFileVersions.documentId, documents.id))).for("share");
+      if (!file) throw new ValidationError("Provide the current project attachment and file version");
+    }
+    const updated = await updateTaskStatus(db, id, "done", actor, reason ?? "Submitted by human", false, undefined, expectedVersion);
+    const [output] = await db.insert(workflowOutputs).values({ requirementId: requirement.id, taskId: id, planRevision: requirement.planRevision,
+      workflowRevision: requirement.workflowRevision, createdBy: actor.id, createdByType: actor.type, type: submit.documentId ? "attachment" : "comment",
+      referenceId: submit.documentId, attachmentFileVersionId: submit.fileVersionId, summary: submit.text ?? submit.url ?? "Submitted without extra material",
+      inlineResult: { text: submit.text, url: submit.url, inputs } }).returning();
+    await db.insert(activityLog).values({ entityType: "task", entityId: id, action: "submitted", actorId: actor.id, actorType: actor.type,
+      metadata: { outputId: output!.id, version: updated.version } });
+    return updated;
+  }
   if (task.review && (fields.assignee !== undefined || fields.assigneeType !== undefined || fields.tags || fields.requirementId))
     throw new ValidationError("Edit the review configuration to change the reviewer or role");
   if (fields.review) {
@@ -783,7 +835,7 @@ export async function batchCreateTasks(
   const results = await db.transaction(async (tx) => {
     const created = [];
     for (const taskInput of input.tasks) {
-      const batchExpectedAt = taskInput.expectedAt ?? new Date(Date.now() + 7 * 86_400_000);
+      const batchExpectedAt = taskInput.expectedAt;
       const taskScope = taskInput.scope ?? "project";
       if (taskScope === "project" && (!taskInput.projectId || !taskInput.requirementId)) {
         throw new ValidationError("Project tasks require projectId and requirementId");
@@ -819,6 +871,7 @@ export async function batchCreateTasks(
           requestedProvider: taskInput.requestedProvider,
           requestedModel: taskInput.requestedModel,
           tags: taskInput.tags,
+          execution: taskInput.execution,
           expectedAt: batchExpectedAt,
           createdBy: actor.id,
         })
@@ -988,6 +1041,7 @@ export interface GanttTask {
   startDate: string;
   endDate: string;
   estimated: boolean;
+  unscheduled: boolean;
   progress: number;
   dependencies: { taskId: string; type: string }[];
 }
@@ -1037,7 +1091,7 @@ export async function getGanttChart(db: Database, projectId: string, authorizedP
       ? t.completedAt!.toISOString()
       : t.expectedAt
         ? t.expectedAt.toISOString()
-        : new Date(t.createdAt.getTime() + 7 * 86_400_000).toISOString();
+        : startDate;
 
     return {
       id: t.id,
@@ -1050,6 +1104,7 @@ export async function getGanttChart(db: Database, projectId: string, authorizedP
       startDate,
       endDate,
       estimated: !hasActualEnd,
+      unscheduled: !hasActualEnd && !t.expectedAt,
       progress: STATUS_PROGRESS[t.status] ?? 0,
       dependencies: ((t as any).dependencies ?? []).filter((d: any) => allTasks.some(row => row.id === d.dependsOnTaskId)).map((d: any) => ({
         taskId: d.dependsOnTaskId,

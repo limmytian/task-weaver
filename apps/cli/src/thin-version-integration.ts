@@ -5,7 +5,7 @@ import type { Config } from './config.js'
 import { integrateThinTarget, prepareThinPushSandbox, pushThinDelivery } from './thin-git-delivery.js'
 import { createThinPushRunner, fetchThinVersionTarget, type CompositeWorkspace, type RequirementRepositoryEntry } from './repository-workspace.js'
 
-export interface ThinIntegrationSource { repositoryId: string; sourceBranch: string; sourceCommit: string; targetBranch: string }
+export interface ThinIntegrationSource { confirmed?: { id: string; commit: string } | null; repositoryId: string; sourceBranch: string; sourceCommit: string; targetBranch: string }
 
 /** Integrate one server-accepted commit into its configured version branch. */
 export async function deliverThinVersion(options: {

@@ -30,7 +30,11 @@ const reviewFields = {
 export const workerAcceptanceDecisionSchema = z.object({ ...reviewFields, decision: z.enum(['accept', 'changes_requested']), summary: z.string().trim().min(1).max(2000) }).strict();
 export const workerReleaseSchema = workerFenceSchema.extend({ resultKey: z.string().uuid(), reason: z.string().trim().min(1).max(4000) }).strict();
 export const workerResolveSchema = z.object({ attemptId: z.string().uuid(), disposition: z.enum(['retry', 'review']), reason: z.string().trim().min(10).max(2000), retrySafe: z.boolean().default(false) }).strict().refine(value => value.disposition !== 'retry' || value.retrySafe, 'Explicit retry safety assessment is required');
-export const workerResultSchema = workerFenceSchema.extend({ ...reviewFields, resultKey: z.string().uuid(), outcome: z.enum(['done', 'attention']), summary: z.string().trim().min(1).max(4000), outputId: z.string().uuid().optional(), acceptanceDecision: z.enum(['accept', 'changes_requested']).optional() }).strict().refine(value => value.outcome !== 'done' || value.outputId, 'A verified output is required').refine(value => value.acceptanceDecision !== 'changes_requested' || value.outcome === 'attention', 'Requested changes require review');
+export const workerResultSchema = workerFenceSchema.extend({ ...reviewFields, inlineResult: z.object({
+  text: z.string().trim().min(1).max(65536),
+  url: z.url({ protocol: /^https?$/ }).max(2048).optional(),
+  data: z.json().optional().refine(value => value === undefined || JSON.stringify(value).length <= 32768),
+}).strict().optional(), resultKey: z.string().uuid(), outcome: z.enum(['done', 'attention']), summary: z.string().trim().min(1).max(4000), outputId: z.string().uuid().optional(), acceptanceDecision: z.enum(['accept', 'changes_requested']).optional() }).strict().refine(value => value.inlineResult ? !value.outputId && value.outcome === 'done' && !value.acceptanceDecision : value.outcome !== 'done' || value.outputId, 'A verified output is required').refine(value => value.acceptanceDecision !== 'changes_requested' || value.outcome === 'attention', 'Requested changes require review');
 
 const resourceAlias = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/);
 export const workerResourceSchema = z.discriminatedUnion('kind', [

@@ -1,3 +1,4 @@
+import { executionSchema } from "@task-weaver/contracts"
 import { signEvidenceRegistration } from "../evidence-node-key.js";
 import { Command } from 'commander'
 import * as readline from 'readline/promises'
@@ -276,6 +277,7 @@ export function registerRequirements(program: Command): void {
     .description('create a requirement')
     .requiredOption('--project <id>', 'project ID')
     .requiredOption('--title <title>', 'requirement title')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'requirement description')
     .option('--priority <priority>', 'low|medium|high|critical (default: medium)')
     .option('--status <status>', 'draft|approved|in_progress (default: draft)')
@@ -289,6 +291,7 @@ export function registerRequirements(program: Command): void {
       const data = await post(`/api/v1/projects/${opts.project}/requirements`, {
         title: opts.title,
         description: opts.description,
+        execution: opts.execution ? executionSchema.parse(JSON.parse(opts.execution)) : undefined,
         priority: opts.priority,
         status: opts.status,
         modelTier: opts.modelTier,
@@ -305,6 +308,7 @@ export function registerRequirements(program: Command): void {
     .description('update a requirement')
     .option('--expected-status <status>', 'only change the observed requirement status')
     .option('--title <title>', 'new title')
+    .option('--execution <json>', 'execution preferences (replace overrides, {} to inherit)')
     .option('--description <desc>', 'new description')
     .option('--status <status>', 'new status')
     .option('--priority <priority>', 'new priority')
@@ -321,7 +325,8 @@ export function registerRequirements(program: Command): void {
       if (opts.expectedStatus) body.expectedStatus = opts.expectedStatus
       if (opts.reason !== undefined) body.reason = opts.reason
       if (opts.title) body.title = opts.title
-      if (opts.description) body.description = opts.description
+      if (opts.description !== undefined) body.description = opts.description
+      if (opts.execution) body.execution = executionSchema.parse(JSON.parse(opts.execution))
       if (opts.status) body.status = opts.status
       if (opts.priority) body.priority = opts.priority
       if (opts.modelTier) body.modelTier = opts.modelTier

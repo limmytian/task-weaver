@@ -15,6 +15,12 @@ List commands return `{ "items": [...], "meta": {...} }` with compact summaries 
 
 ---
 
+## Choose resources per task
+
+Read `tw task get <id> --json` for the execution preview and recent output IDs. Leave deadlines unset unless specified. Use the description for ordinary instructions, such as "Write back a direct answer" or "Upload the report without Git". Use `--execution` for precise exceptions. A project default is snapshotted on requirement creation. Keep unrelated defaults when clearing an override.
+
+Use `--role collect` on a dependent task to collect delivered versions. Add a separate integration task only for distinct configured branches with verified review dependencies. Inspect uncertain writes before any retry. A status correction never constitutes a submission, review or remote operation.
+
 ## Verified access prerequisite
 
 Use `tw auth login` with hidden scoped-Key input and check `tw auth whoami --json`
