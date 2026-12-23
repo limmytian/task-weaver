@@ -358,6 +358,22 @@ test("MCP transports use live scoped authority and preserve collaboration guards
     assert.equal((await invoke("tw_plan_validate", { plan: input })).dryRun, true);
     const applied = await invoke("tw_plan_apply", { plan: input, idempotencyKey: randomUUID() });
     assert.equal((await invoke("tw_tasks_context", { id: applied.refs.tasks[0].id })).entity.id, applied.refs.tasks[0].id);
+    const gatePlan = { projectId: f.project.id, requirements: [{ key: "design", title: "Design", status: "approved", tasks: [
+      { key: "draft", title: "Draft" },
+      { key: "gate", title: "Sign off", dependsOn: ["draft"], review: { kind: "human", reviewerId: f.owner.context.actor.id,
+        criteria: ["Design is complete"], reworkTaskIds: ["draft"] } },
+    ] }] };
+    const created = await invoke("tw_plan_apply", { plan: gatePlan, idempotencyKey: randomUUID() });
+    const [draft, gate] = created.refs.tasks;
+    await invoke("tw_tasks_status", { id: draft.id, status: "done" });
+    const view = await invoke("tw_tasks_review", { id: gate.id });
+    assert.deepEqual(view.config.reworkTaskIds, [draft.id]);
+    const decision = { expectedVersion: view.version, fingerprint: view.fingerprint, checks: [true], decision: "accept", feedback: "Inspected draft" };
+    assert.equal((await call("tw_tasks_decide_review", { id: gate.id, decision }, agentKey.rawKey)).ok, false);
+    assert.equal((await call("tw_tasks_decide_review", { id: gate.id, decision }, readKey.rawKey)).ok, false);
+    assert.equal((await invoke("tw_tasks_decide_review", { id: gate.id, decision })).state, "accepted");
+    const observed = await otherClient.callTool({ name: "tw_tasks_review", arguments: { id: gate.id } });
+    assert.equal((observed.structuredContent as any).data.history.length, 1);
     const memoryInput = { title: `${transportName} continuity memory`, content: "Preserve the verified handoff between sessions.", projectId: f.project.id, confirmed: true, idempotencyKey: randomUUID() };
     const [saved, replayed] = await Promise.all([invoke("tw_memories_record", memoryInput), invoke("tw_memories_record", memoryInput)]);
     assert.equal(saved.id, replayed.id);

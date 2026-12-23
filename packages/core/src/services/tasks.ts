@@ -1,3 +1,4 @@
+import { reviewFields, assertAcyclicEdge } from "./review-plan";
 import { guardProgress } from "./progress";
 import { ProgressConflictError } from "@task-weaver/contracts";
 import type { SQL } from "drizzle-orm";
@@ -414,6 +415,7 @@ export async function getRequirementTaskDependencyGraph(
         status: task.status,
         priority: task.priority,
         requirementId: task.requirementId!,
+        reviewKind: task.review?.kind,
         external: false,
       })),
       ...externalNodes.values(),
@@ -431,6 +433,13 @@ export async function updateTask(
   const task = await getTask(db, id);
 
   const { expectedVersion, reason, ...fields } = input;
+  if (task.review && (fields.assignee !== undefined || fields.assigneeType !== undefined || fields.tags || fields.requirementId))
+    throw new ValidationError("Edit the review configuration to change the reviewer or role");
+  if (fields.review) {
+    if (expectedVersion === undefined || fields.requirementId) throw new ValidationError("Configure the review against the current task version");
+    await guardProgress(db, { taskId: id }, actor, "todo", task.version);
+    Object.assign(fields, await reviewFields(db, task, fields.review, fields.tags));
+  }
   if (task.scope === "personal" && (fields.requirementId || fields.executionSliceId)) {
     throw new ValidationError("Personal tasks cannot be moved into a requirement or execution slice");
   }
@@ -442,6 +451,9 @@ export async function updateTask(
     await validateTaskSlice(db, targetRequirementId, fields.executionSliceId);
   }
   if (fields.requirementId && fields.requirementId !== task.requirementId) {
+    const [reviewEdge] = await db.select({ id: tasks.id }).from(taskDependencies).innerJoin(tasks, eq(tasks.id, taskDependencies.taskId))
+      .where(and(eq(taskDependencies.dependsOnTaskId, id), eq(taskDependencies.type, "blocks"), sql`${tasks.review} IS NOT NULL`)).limit(1);
+    if (reviewEdge) throw new ValidationError("Remove the review dependency before moving this input");
     const linkedRepositories = await db
       .select({ repositoryId: taskRepositories.repositoryId })
       .from(taskRepositories)
@@ -652,8 +664,13 @@ export async function addTaskDependency(
   actor: Actor,
   description?: string,
 ) {
-  await getTask(db, taskId);
-  await getTask(db, dependsOnTaskId);
+  const target = await getTask(db, taskId);
+  const blocker = await getTask(db, dependsOnTaskId);
+  if (type === "blocks") {
+    if (target.review && blocker.requirementId !== target.requirementId)
+      throw new ValidationError("Review inputs must belong to the same requirement");
+    await assertAcyclicEdge(db, taskId, dependsOnTaskId);
+  }
 
   if (taskId === dependsOnTaskId) {
     throw new ValidationError("A task cannot depend on itself");
@@ -741,6 +758,15 @@ export async function deleteTask(
 }
 
 export async function removeTaskDependency(db: Database, depId: string, _expectedParentId?: string) {
+  const [edge] = await db.select().from(taskDependencies).where(eq(taskDependencies.id, depId));
+  if (edge?.type === "blocks") {
+    const parent = await getTask(db, edge.taskId);
+    if (parent.review) {
+      const inputs = await db.select().from(taskDependencies).where(and(eq(taskDependencies.taskId, parent.id), eq(taskDependencies.type, "blocks")));
+      if (inputs.length <= 1 || parent.review.reworkTaskIds.includes(edge.dependsOnTaskId))
+        throw new ValidationError("Keep at least one input and remove the rework target from review settings first");
+    }
+  }
   const [deleted] = await db
     .delete(taskDependencies)
     .where(eq(taskDependencies.id, depId))

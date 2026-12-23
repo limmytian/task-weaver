@@ -6,7 +6,7 @@ import {
   requirementPrioritySchema,
   requirementStatusSchema,
 } from "./requirements";
-import { taskPrioritySchema, taskStatusSchema } from "./tasks";
+import { reviewConfigSchema, taskPrioritySchema, taskStatusSchema } from "./tasks";
 import { requirementWorkflowSchema, workflowPresetSchema } from "./workflows";
 
 const keySchema = z.string().min(1).max(120);
@@ -95,6 +95,7 @@ export const planDocumentSchema = z.object({
 });
 
 export const planTaskSchema = z.object({
+  review: reviewConfigSchema.extend({ reworkTaskIds: z.array(keySchema).max(100) }).optional(),
   key: keySchema,
   existingId: z.string().uuid().optional(),
   title: z.string().min(1).max(500).optional(),

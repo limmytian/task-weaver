@@ -69,7 +69,25 @@ export const createPersonalTaskSchema = baseCreateTaskSchema
     personalOwnerType: z.enum(["human", "agent"]).optional(),
   });
 
+export const reviewConfigSchema = z.object({
+  kind: z.enum(["human", "agent"]),
+  reviewerId: z.string().uuid(),
+  criteria: z.array(z.string().trim().min(1).max(500)).min(1).max(20),
+  reworkTaskIds: z.array(z.string().uuid()).max(100),
+  maxRounds: z.number().int().min(0).max(10).default(2),
+}).strict();
+
+export const reviewDecisionSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  decision: z.enum(["accept", "changes_requested"]),
+  feedback: z.string().trim().min(1).max(2000),
+  checks: z.array(z.boolean()).min(1).max(20),
+  targets: z.array(z.string().uuid()).max(100).default([]),
+}).strict();
+
 export const updateTaskSchema = z.object({
+  review: reviewConfigSchema.optional(),
   title: z.string().min(1).max(500).optional(),
   reason: z.string().trim().min(1).max(2000).optional().describe("Audit reason for this update; not an entity field or execution input"),
   description: z.string().optional(),

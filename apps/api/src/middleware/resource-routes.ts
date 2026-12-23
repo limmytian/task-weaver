@@ -123,6 +123,8 @@ const ordinaryRoutes: Array<[string, RegExp]> = [
   ["GET", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/?$")],
   ["PATCH", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/?$")],
   ["PATCH", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/status/?$")],
+  ["GET", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/review/?$")],
+  ["POST", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/review/?$")],
   ["DELETE", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/?$")],
   ["POST", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/comments/?$")],
   ["POST", new RegExp("^/api/v1/tasks/[0-9a-fA-F-]{36}/notes/?$")],

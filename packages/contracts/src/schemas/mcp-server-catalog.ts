@@ -7,7 +7,7 @@ import { resolveSkillCapabilitiesSchema, runSkillCapabilitySchema } from "./capa
 import { mcpMemorySearchSchema, mcpMemoryGetSchema, mcpMemoryRecordSchema, mcpMemoryUpdateSchema, mcpMemoryForgetSchema, mcpMemoryPreviewSchema } from "./mcp-memory";
 import { projectStatusSchema, listProjectsSchema } from "./projects";
 import { createRequirementSchema, updateRequirementSchema, listRequirementsSchema, createRequirementDependencySchema, linkDocumentToRequirementSchema } from "./requirements";
-import { createTaskSchema, createPersonalTaskSchema, updateTaskSchema, updateTaskStatusSchema, createTaskCommentSchema, createTaskDependencySchema } from "./tasks";
+import { reviewDecisionSchema, createTaskSchema, createPersonalTaskSchema, updateTaskSchema, updateTaskStatusSchema, createTaskCommentSchema, createTaskDependencySchema } from "./tasks";
 import { createDocumentSchema, updateDocumentSchema, listDocumentsSchema, linkDocumentToTaskSchema } from "./documents";
 import { mcpServerPageSchema, mcpServerReadTools, type McpServerToolName } from "./mcp-server";
 
@@ -53,6 +53,8 @@ export const mcpServerCatalog = [
   tool("tw_tasks_list", "List project tasks or the credential owner's personal tasks.", taskList),
   tool("tw_tasks_get", "Read one task without loading comments and history.", byId),
   tool("tw_tasks_create", "Create a project task under a requirement or a personal task.", taskCreate),
+  tool("tw_tasks_review", "Inspect review criteria, versioned evidence, fingerprint and decision history.", byId),
+  tool("tw_tasks_decide_review", "Record the assigned human reviewer’s explicit decision on inspected inputs.", z.object({ id, decision: reviewDecisionSchema }).strict()),
   tool("tw_tasks_update", "Update task fields; supply expectedVersion to detect concurrent changes.", z.object({ id, patch: updateTaskSchema.omit({ requestedProvider: true, requestedModel: true, branchName: true }).strict() }).strict()),
   tool("tw_tasks_status", "Correct progress. Unfinished dependencies produce warnings and still block worker acquisition.", updateTaskStatusSchema.omit({ force: true, leaseGeneration: true, daemonId: true }).extend({ id }).strict()),
   tool("tw_task_comments_list", "Read a bounded page of task comments.", byId.extend(page).strict()),

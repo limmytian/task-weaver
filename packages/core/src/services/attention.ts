@@ -75,7 +75,12 @@ export function createAttentionService(context: VerifiedRequestContext) {
           .innerJoin(repositories, eq(repositories.id, requirementRepositories.repositoryId))
           .where(and(eq(requirementRepositories.requirementId, requirements.id), eq(requirementRepositories.deliveryStatus, "failed"), repositoryPredicate(authority)))),
           sql`${requirements.workflowState} @> '{"delivery":"failed"}' OR ${requirements.workflowState} @> '{"acceptance":"failed"}' OR ${requirements.workflowState} @> '{"integration":"failed"}'`)!;
-        const review = inArray(requirements.status, ["in_review", "ready_to_merge"]);
+        const review = or(inArray(requirements.status, ["in_review", "ready_to_merge"]),
+          exists(tx.select({ id: tasks.id }).from(tasks).where(and(eq(tasks.requirementId, requirements.id),
+            taskResourcePredicate(authority), sql`${tasks.review} IS NOT NULL`,
+            or(eq(tasks.status, "in_review"), and(eq(tasks.status, "todo"), sql`${tasks.review}->>'kind' = 'human'`,
+              sql`NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id = d.depends_on_task_id
+                WHERE d.task_id = ${tasks.id} AND d.type = 'blocks' AND b.status <> 'done')`))))))!;
         const blocked = or(taskBlocked, exists(tx.select({ id: requirementDependencies.id }).from(requirementDependencies)
           .innerJoin(upstream, eq(upstream.id, requirementDependencies.dependsOnRequirementId))
           .where(and(eq(requirementDependencies.requirementId, requirements.id), eq(requirementDependencies.type, "blocks"),

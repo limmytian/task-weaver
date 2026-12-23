@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import {
-  createResourceServices,
+  createResourceServices, taskReview, reviewDecisionSchema,
   createThinWorkerService,
   personalResourceOwnerId,
   createTaskSchema,
@@ -228,6 +228,15 @@ tasks.patch("/tasks/batch", async (c) => {
 });
 
 // ---- Task-scoped routes ----
+
+tasks.get("/tasks/:id/review", async c =>
+  c.json(await taskReview(c.get("db"), c.get("identity"), c.req.param("id"))));
+
+tasks.post("/tasks/:id/review", async c => {
+  const parsed = reviewDecisionSchema.safeParse(await c.req.json());
+  if (!parsed.success) return c.json({ error: "Invalid review decision", details: parsed.error.flatten() }, 400);
+  return c.json(await taskReview(c.get("db"), c.get("identity"), c.req.param("id"), parsed.data));
+});
 
 // GET /tasks/:id - Get task detail
 tasks.get("/tasks/:id", async (c) => {

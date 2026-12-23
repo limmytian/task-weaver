@@ -11,12 +11,16 @@ async function exerciseDisconnectedReservation() {
   const postgres = process.env.TW_POSTGRES_FORMAT === 'esm'
     ? (await import('../packages/db/node_modules/postgres/src/index.js')).default
     : require('postgres');
-  const pool = postgres(databaseUrl, { max: 2 });
+  const closed = Promise.withResolvers();
+  const pool = postgres(databaseUrl, { max: 2, onclose: closed.resolve });
   const killer = postgres(databaseUrl, { max: 1 });
   const reserved = await pool.reserve();
   try {
     const [{ pid }] = await reserved`select pg_backend_pid() as pid`;
     await killer`select pg_terminate_backend(${pid})`;
+    // Wait for the driver to observe the close. An in-flight read can still
+    // receive ECONNRESET before the reserved connection loses its socket.
+    await closed.promise;
     await assert.rejects(reserved`select 1`, { code: 'CONNECTION_CLOSED' });
     await assert.rejects(reserved`select 1`, { code: 'CONNECTION_CLOSED' });
     reserved.release();

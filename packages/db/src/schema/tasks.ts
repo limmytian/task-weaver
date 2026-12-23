@@ -2,6 +2,7 @@ import {
   boolean,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -11,6 +12,27 @@ import {
 import { actorTypeEnum, taskPriorityEnum, taskScopeEnum, taskStatusEnum } from "./enums";
 import { projects } from "./projects";
 import { executionSlices, requirements } from "./requirements";
+
+export type ReviewConfig = {
+  kind: "human" | "agent";
+  reviewerId: string;
+  criteria: string[];
+  reworkTaskIds: string[];
+  maxRounds: number;
+};
+
+export type ReviewInput = {
+  taskId: string;
+  version: number;
+  status: string;
+  outputId: string | null;
+  documentId: string | null;
+  fileId: string | null;
+  currentFileId: string | null;
+  availability: string | null;
+  commit: string | null;
+  deliveries: string[] | null;
+};
 
 export const tasks = pgTable(
   "tasks",
@@ -33,6 +55,7 @@ export const tasks = pgTable(
     assigneeType: actorTypeEnum("assignee_type"),
     requestedProvider: text("requested_provider"),
     requestedModel: text("requested_model"),
+    review: jsonb("review").$type<ReviewConfig>(),
     tags: text("tags").array(),
     branchName: text("branch_name"),
     expectedAt: timestamp("expected_at", { withTimezone: true }),
@@ -56,6 +79,27 @@ export const tasks = pgTable(
     index("idx_tasks_execution_slice").on(table.executionSliceId),
   ],
 );
+
+export const taskReviews = pgTable("task_reviews", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  taskId: uuid("task_id").notNull().references(() => tasks.id, { onDelete: "cascade" }),
+  round: integer("round").notNull(),
+  actorId: uuid("actor_id").notNull(),
+  actorType: actorTypeEnum("actor_type").notNull(),
+  attemptId: uuid("attempt_id"),
+  config: jsonb("config").$type<ReviewConfig>().notNull(),
+  inputs: jsonb("inputs").$type<ReviewInput[]>().notNull(),
+  taskVersion: integer("task_version").notNull(),
+  decision: text("decision", { enum: ["accept", "changes_requested"] }).notNull(),
+  feedback: text("feedback").notNull(),
+  checks: jsonb("checks").$type<boolean[]>().notNull(),
+  targets: uuid("targets").array().notNull(),
+  escalated: boolean("escalated").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, table => [
+  uniqueIndex("task_reviews_round").on(table.taskId, table.round),
+  uniqueIndex("task_reviews_version").on(table.taskId, table.taskVersion),
+]);
 
 export const taskClaims = pgTable(
   "task_claims",

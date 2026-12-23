@@ -1,5 +1,6 @@
+import { reviewsSatisfied } from "./task-reviews";
 import { z } from 'zod';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { tiAgentRuns, tiAgentPolicies, tiAgentModelConfigs, tasks, workerAttempts, requirements, taskDependencies, type Database } from '@task-weaver/db';
 import { AuthenticationError, AuthorizationError, credentialGrantsSchema } from '@task-weaver/contracts';
 import { getBoundCredentialAuthority } from './api-keys';
@@ -55,7 +56,9 @@ export async function liveTiRunAuthority(db: Database, runId: string, requireLea
 }
 
 export async function assertTiTaskReady(db: Database, task: typeof tasks.$inferSelect) {
-  if (task.status === 'done' || task.status === 'cancelled') throw new AuthorizationError();
+  if (task.review || task.status === 'done' || task.status === 'cancelled') throw new AuthorizationError();
+  const [row] = await db.execute(sql`SELECT ${reviewsSatisfied(sql`${task.id}::uuid`)} AS ready`);
+  if (!row?.ready) throw new AuthorizationError();
   const blockers = await db.select({ status: tasks.status }).from(taskDependencies).innerJoin(tasks, eq(tasks.id, taskDependencies.dependsOnTaskId)).where(and(eq(taskDependencies.taskId, task.id), eq(taskDependencies.type, 'blocks')));
   if (blockers.some(row => row.status !== 'done')) throw new AuthorizationError();
 }

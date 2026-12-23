@@ -1,3 +1,4 @@
+import { taskReview } from "../services/task-reviews";
 import { replayDurableEvents, getDurableEventCheckpoint, acknowledgeDurableEvents } from "../services/durable-events";
 import { readOperationalContext } from "./operational-context";
 import { readDocumentHistory } from "./document-history";
@@ -110,6 +111,8 @@ export function createAuthorizedMcpExecutor(db: Database, identity: VerifiedRequ
       case "tw_tasks_list": return paged(await tasks.listTasks(db, { ...listTasksSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), view: "summary" }));
       case "tw_tasks_get": return tasks.getTask(db, id);
       case "tw_tasks_create": return tasks.createTask(db, createTaskSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), actor);
+      case "tw_tasks_review": return taskReview(db, identity, id);
+      case "tw_tasks_decide_review": return taskReview(db, identity, id, raw.decision);
       case "tw_tasks_update": return tasks.updateTask(db, id, updateTaskSchema.parse(raw.patch), actor);
       case "tw_tasks_status": return tasks.updateTaskStatus(db, id, raw.status as "todo" | "in_progress" | "in_review" | "done" | "cancelled", actor, raw.reason as string | undefined, false, undefined, raw.expectedVersion as number | undefined);
       case "tw_task_comments_list": return tasks.listTaskCommentsPage(db, id, page);

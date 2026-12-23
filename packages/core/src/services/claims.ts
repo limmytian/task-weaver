@@ -1,3 +1,4 @@
+import { assertReviews } from "./task-reviews";
 import { enforceRecoveryAcquisition, recordExpiredExecution } from "./execution-recovery";
 import { assertRunNotInvalidated } from "./planning-impact";
 import { ClaimConflictError } from "@task-weaver/contracts";
@@ -53,11 +54,13 @@ export async function claimTask(
     await lockLegacyProjects(tx as unknown as Database, [taskId]);
     // Lock the task row to serialize concurrent claims
     const rows = await tx.execute(
-      sql`SELECT id, status, assignee, project_id FROM tasks WHERE id = ${taskId} FOR UPDATE`,
+      sql`SELECT id, status, assignee, project_id, review FROM tasks WHERE id = ${taskId} FOR UPDATE`,
     );
     const row = (rows as unknown as Record<string, unknown>[])[0];
     if (!row) throw new NotFoundError("Task not found");
 
+    if (row.review) throw new ValidationError("Use the configured review decision or fenced Worker");
+    await assertReviews(tx as unknown as Database, taskId);
     const status = row.status as string;
     if (status === "cancelled" || status === "done") {
       throw new ValidationError(`Cannot claim a task with status '${status}'`);
@@ -571,7 +574,7 @@ export async function batchClaimTasks(
 
     for (const taskId of taskIds) {
       const rows = await tx.execute(
-        sql`SELECT id, status, assignee, project_id FROM tasks WHERE id = ${taskId} FOR UPDATE`,
+        sql`SELECT id, status, assignee, project_id, review FROM tasks WHERE id = ${taskId} FOR UPDATE`,
       );
       const row = (rows as unknown as Record<string, unknown>[])[0];
 
@@ -580,6 +583,11 @@ export async function batchClaimTasks(
         continue;
       }
 
+      if (row.review) {
+        problems.push({ taskId, reason: "Use the configured review decision or fenced Worker" });
+        continue;
+      }
+      await assertReviews(tx as unknown as Database, taskId);
       const status = row.status as string;
       const projectId = (row.project_id ?? row.projectId) as string;
       const assignee = (row.assignee ?? null) as string | null;

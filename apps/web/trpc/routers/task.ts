@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { router, ordinaryResourceProcedure as resourceProcedure } from "../init";
 import {
-  createResourceServices,
+  createResourceServices, taskReview, reviewDecisionSchema,
   createTaskSchema,
   createPersonalTaskSchema,
   updateTaskSchema,
@@ -16,6 +16,11 @@ import {
 } from "@task-weaver/core";
 
 export const taskRouter = router({
+  review: resourceProcedure.input(z.object({ id: z.string().uuid() }))
+    .query(({ ctx, input }) => taskReview(ctx.db, ctx.identity, input.id)),
+  decideReview: resourceProcedure.input(z.object({ id: z.string().uuid(), decision: reviewDecisionSchema }))
+    .mutation(({ ctx, input }) => taskReview(ctx.db, ctx.identity, input.id, input.decision)),
+
   list: resourceProcedure
     .input(listTasksSchema)
     .query(async ({ ctx, input }) => {

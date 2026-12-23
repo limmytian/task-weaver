@@ -556,7 +556,9 @@ The Worker does not enable this profile setting automatically. If the executor
 reports a possible sandbox initialization failure, inspect its session and
 runtime before assessing whether a retry is safe.
 
-For a requirement with linked repositories, configure each repository's requirement working branch and distinct version target branch. A coordinator plan contains implementation tasks, one `worker:acceptance` task depending on every implementation task, and one `worker:integration` task depending on acceptance. The acceptance worker fixes server-verified requirement branch snapshots. The integration worker merges those accepted commits into the configured version branches, resolves conflicts through its executor, and records confirmed delivery before completing. If a requirement branch changes after acceptance, run acceptance again. For requirements without linked repositories, retain the acceptance task and artifact delivery without an integration task.
+Use zero or more [review tasks](../../docs/task-reviews.md) where a decision is necessary. Inspect a node with `tw task review "$TASK_ID" --json`. Blocking inputs define the scope. Only the designated human or fenced AI reviewer can decide. Follow repair feedback on selected inputs and inspect fresh evidence before resubmission.
+
+For a requirement with linked repositories, configure distinct working and version target branches. The coordinator includes a final `worker:integration` task depending on the Worker reviews covering Git deliveries. The server verifies the reviewed commits against current branches. Recheck changed inputs before integration. A plan without linked repositories can omit both review and integration.
 
 Add `--once` to handle at most one task, or `--requirement "$REQ_ID"` to restrict the queue. The worker pulls eligible tasks, renews the task attempt, and uses notifications as wakeups with polling fallback. It prepares a task-local commit, integrates the latest requirement branch, resolves conflicts through the executor, and submits a normal fast-forward push under a server-side delivery slot. Non-code work can deliver an artifact without Git signoff settings.
 

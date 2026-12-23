@@ -562,7 +562,8 @@ function TaskDependencyDag({
     status: task.status,
     priority: task.priority,
     external: task.external,
-    meta: task.external ? "Dependency from another requirement" : null,
+    meta: task.external ? "Dependency from another requirement" :
+      "reviewKind" in task && task.reviewKind ? (task.reviewKind === "human" ? "Human review" : "AI review") : null,
   }));
   const edges = data?.edges.map((edge) => ({
     id: edge.id,
@@ -576,7 +577,7 @@ function TaskDependencyDag({
       <div>
         <h2 className="text-sm font-medium">Task DAG</h2>
         <p className="text-xs text-muted-foreground">
-          Arrows point from prerequisite tasks to the tasks they unblock.
+          Arrows point from prerequisites to the tasks they unblock. Open a pending task to configure a human or AI review of its prerequisites.
         </p>
       </div>
       <DependencyDag

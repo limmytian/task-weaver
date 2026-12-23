@@ -1,3 +1,4 @@
+import { requireCurrentReviews, requirementReviews } from "./task-reviews";
 import { guardProgress } from "./progress";
 import { ProgressConflictError } from "@task-weaver/contracts";
 import { captureDeliveryBaseline } from "./trusted-forge";
@@ -331,6 +332,7 @@ export async function advanceWorkflowStage(
     const dependencies = await db.query.requirementDependencies.findMany({ where: and(eq(requirementDependencies.requirementId, requirementId), eq(requirementDependencies.type, "blocks")), with: { dependsOn: true } });
     if (dependencies.some((dependency) => !["done", "cancelled"].includes(dependency.dependsOn.status))) throw new ValidationError("Requirement dependencies are incomplete");
   }
+  const gates = input.decision === "complete" ? await requireCurrentReviews(db, requirementId) : [];
   const order = ["delivery", "acceptance", "integration"] as const;
   const stageIndex = order.indexOf(input.stage);
   if (order.slice(0, stageIndex).some((stage) => state[stage] !== "complete" && state[stage] !== "skipped")) {
@@ -386,6 +388,21 @@ export async function advanceWorkflowStage(
       else break;
     }
   }
+  // Reuse a human signoff only for the identical, complete task scope.
+  // A separate instruction or repository-level delivery requires its own proof.
+  let reusedReview: string | undefined;
+  if (input.stage === "delivery" && input.decision === "complete" && workflow.acceptance.mode === "manual"
+      && !workflow.acceptance.instructions.trim() && workflow.delivery.method === "none" && gates.length) {
+    const children = await db.select({ id: tasks.id }).from(tasks).where(and(eq(tasks.requirementId, requirementId), eq(tasks.status, "done")));
+    const equivalent = gates.find(gate => gate.config?.kind === "human"
+      && workflow.acceptance.requiredChecks.every(check => gate.config!.criteria.includes(check))
+      && children.every(child => child.id === gate.taskId || gate.inputs?.some(item => item.taskId === child.id)));
+    if (equivalent) {
+      reusedReview = equivalent.taskId;
+      state.acceptance = "complete";
+      if (workflow.integration.mode === "skip") state.integration = "skipped";
+    }
+  }
   const nextStatus = input.decision !== "complete"
     ? input.decision === "changes_requested" ? "in_progress" : input.stage === "integration" ? "ready_to_merge" : input.stage === "acceptance" ? "in_review" : "in_progress"
     : order.every((stage) => state[stage] === "complete" || state[stage] === "skipped")
@@ -414,7 +431,7 @@ export async function advanceWorkflowStage(
   await db.insert(activityLog).values({
     entityType: "requirement", entityId: requirementId, action: "workflow_stage_advanced",
     actorId: actor.id, actorType: actor.type,
-    metadata: { stage: input.stage, decision: input.decision, reason: input.reason, checks: input.checks, workflowRevision: requirement.workflowRevision, from: requirement.workflowState, to: state, status: nextStatus },
+    metadata: { ...(reusedReview ? { reusedReview } : {}), stage: input.stage, decision: input.decision, reason: input.reason, checks: input.checks, workflowRevision: requirement.workflowRevision, from: requirement.workflowState, to: state, status: nextStatus },
   });
   await emitDurable(db, { type: "requirement_updated", projectId: requirement.projectId, requirementId });
   return updated;
@@ -437,6 +454,7 @@ export async function reconcileCompletedRequirement(db: Database, requirementId:
   if (controls.some(control => control.phase !== "resumed")) return;
   const children = await db.query.tasks.findMany({ where: eq(tasks.requirementId, requirementId) });
   if (!children.length || children.some(task => !["done", "cancelled"].includes(task.status))) return;
+  if (children.some(task => task.review) && (await requirementReviews(db, requirementId)).some(row => !row.current)) return;
   const dependencies = await db.query.requirementDependencies.findMany({ where: and(eq(requirementDependencies.requirementId, requirementId), eq(requirementDependencies.type, "blocks")), with: { dependsOn: true } });
   if (dependencies.some(link => !["done", "cancelled"].includes(link.dependsOn.status))) return;
   await advanceWorkflowStage(db, requirementId, {

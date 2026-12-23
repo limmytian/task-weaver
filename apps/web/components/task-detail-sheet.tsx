@@ -1,5 +1,6 @@
 "use client";
 
+import { ReviewPanel } from "./review-panel";
 import { WorkerQuota } from "./worker-quota";
 
 import { useState, useSyncExternalStore } from "react";
@@ -117,6 +118,9 @@ export function TaskDetailSheet({
 
   const invalidateTaskQueries = () => {
     utils.task.get.invalidate({ id: taskId! });
+    utils.task.review.invalidate();
+    utils.task.dependencyGraph.invalidate();
+    utils.requirement.get.invalidate();
     if (effectiveProjectId) {
       utils.task.board.invalidate({ projectId: effectiveProjectId });
       utils.task.boardPage.invalidate({ projectId: effectiveProjectId });
@@ -293,7 +297,7 @@ export function TaskDetailSheet({
                 aria-label="Assignee"
                 className="h-10 w-full rounded-md border bg-background px-3 text-sm sm:h-9"
                 value={task.assignee ?? ""}
-                disabled={task.status === "cancelled" || updateTask.isPending || candidates.isError || candidates.isLoading}
+                disabled={!!task.review || task.status === "cancelled" || updateTask.isPending || candidates.isError || candidates.isLoading}
                 onChange={(event) => {
                   const candidate = candidates.data?.find((actor) => actor.id === event.target.value);
                   updateTask.mutate({
@@ -366,7 +370,7 @@ export function TaskDetailSheet({
                   variant="outline"
                   className="text-xs cursor-pointer hover:bg-destructive/10 hover:text-destructive transition-colors"
                   onClick={() => {
-                    if (updateTask.isPending || task.status === "cancelled") return;
+                    if (task.review || updateTask.isPending || task.status === "cancelled") return;
                     const newTags = (task.tags ?? []).filter((t) => t !== tag);
                     updateTask.mutate({ id: task.id, data: { tags: newTags } });
                   }}
@@ -378,7 +382,7 @@ export function TaskDetailSheet({
               <Input
                 className="h-7 w-24 text-xs"
                 placeholder="+ tag"
-                disabled={task.status === "cancelled" || updateTask.isPending}
+                disabled={!!task.review || task.status === "cancelled" || updateTask.isPending}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     const val = (e.target as HTMLInputElement).value.trim();
@@ -538,6 +542,11 @@ export function TaskDetailSheet({
                 ))}
               </div>
             </div>
+          )}
+
+          {task.projectId && (task.review || task.status === "todo") && (
+            <ReviewPanel key={task.id + task.version} task={task} candidates={candidates.data ?? []}
+              onChange={invalidateTaskQueries} onSelect={onTaskSelect} />
           )}
 
           {/* Dependencies */}

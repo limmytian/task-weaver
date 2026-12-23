@@ -59,7 +59,7 @@ test('once worker runs a bounded deterministic executor and parks empty results'
   assert.deepEqual(new Set(runs.map(run => run.taskId)), new Set(children.map(child => child.id)));
   assert.ok(runs.every(run => run.state === 'completed'));
   assert.ok(runs.every(run => run.usage === 'unknown'));
-  const usageRows = await db.select().from(agentUsageRuns);
+  const usageRows = await db.select().from(agentUsageRuns).where(eq(agentUsageRuns.projectId, f.project.id));
   assert.equal(usageRows.length, 2, 'Every executor process must register its usage counters');
   assert.deepEqual(new Set(usageRows.map(row => row.leaseRunId)), new Set(runs.map(run => run.attemptId)));
   assert.ok(usageRows.every(row => row.outcome === 'succeeded' && row.summary.completeness === 'complete' && row.summary.inputTokens === 100 && row.summary.outputTokens === 20));
@@ -193,7 +193,7 @@ test('once worker runs a bounded deterministic executor and parks empty results'
       assert.equal(await fs.readFile(join(input.cwd, manifest.repositories[0].relativePath, 'worker.txt'), 'utf8'), 'delivered\n');
       assert.equal(await fs.readFile(join(input.cwd, manifest.repositories[0].relativePath, 'worker-b.txt'), 'utf8'), 'delivered\n');
       await writeFile(join(input.cwd, 'result.md'), 'Reviewed the delivered branch and evidence.\n');
-      await writeFile(join(input.cwd, 'decision.json'), JSON.stringify({ decision: 'accept', summary: 'Git delivery reviewed' }));
+      await writeFile(join(input.cwd, 'decision.json'), JSON.stringify({ decision: 'accept', summary: 'Git delivery reviewed', checks: [true], targets: [] }));
       return { ok: true, reason: 'Fixture Git acceptance', quotaBlocked: false };
     } };
     const gitReviewed = await runThinOnce({ ...opts, requirementId: gitReq!.id, executor: gitReviewer, config: { ...config, nodeId: 'git-review-fixture' } });
@@ -232,11 +232,26 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     assert.equal((await readIntegration()).status, 409, 'acceptance must cover completed work even without a declared edge');
     await db.update(tasks).set({ status: 'cancelled' }).where(eq(tasks.id, unfinished!.id));
     assert.equal((await readIntegration()).status, 200);
+    // Add a second scoped decision at the same Git head. A progress edit alone
+    // must never satisfy it, even when the legacy review has already passed.
+    const [scoped] = await db.insert(tasks).values({ projectId: f.project.id, requirementId: gitReq!.id,
+      title: 'Scoped Git check', tags: ['worker:acceptance'], createdBy: f.owner.context.actor.id,
+      assignee: agent.id, assigneeType: 'agent', review: { kind: 'agent', reviewerId: agent.id,
+        criteria: ['Check current Git evidence'], reworkTaskIds: [gitTask!.id], maxRounds: 1 } }).returning();
+    await db.insert(taskDependencies).values([
+      { taskId: scoped!.id, dependsOnTaskId: gitTask!.id }, { taskId: integration!.id, dependsOnTaskId: scoped!.id },
+    ]);
+    await db.update(tasks).set({ status: 'done' }).where(eq(tasks.id, scoped!.id));
+    assert.equal((await readIntegration()).status, 409);
+    await db.update(tasks).set({ status: 'todo' }).where(eq(tasks.id, scoped!.id));
+    const checked = await runThinOnce({ ...opts, requirementId: gitReq!.id, executor: gitReviewer, config: { ...config, nodeId: 'extra-review' } });
+    assert.equal(checked.state, 'completed', checked.reason);
+    assert.equal((await readIntegration()).status, 200);
     const integrationService = createThinWorkerService(await f.auth.resolve(new Headers({ authorization: `Bearer ${key.rawKey}` })));
     const prepareVersion = { ...integrationFence, operationKey: crypto.randomUUID(), repositoryId: gitRepo!.id, expectedHead: 'a'.repeat(40), proposedHead: 'b'.repeat(40) };
     await assert.rejects(integrationService.prepareGitDelivery(db, { ...prepareVersion, targetBranch: 'main' }), /cannot prepare task-branch deliveries/);
     const versionDelivery = await integrationService.prepareIntegrationDelivery(db, prepareVersion);
-    assert.equal(versionDelivery.purpose, 'integration'); assert.equal(versionDelivery.acceptanceAttemptId, gitReviewed.attemptId); assert.equal(versionDelivery.acceptedCommit, acceptedSnapshot!.commit); assert.equal(versionDelivery.targetBranch, 'release');
+    assert.equal(versionDelivery.purpose, 'integration'); assert.ok([gitReviewed.attemptId, checked.attemptId].includes(versionDelivery.acceptanceAttemptId!)); assert.equal(versionDelivery.acceptedCommit, acceptedSnapshot!.commit); assert.equal(versionDelivery.targetBranch, 'release');
     assert.equal((await integrationService.prepareIntegrationDelivery(db, prepareVersion)).id, versionDelivery.id);
     await assert.rejects(integrationService.prepareIntegrationDelivery(db, { ...prepareVersion, proposedHead: 'c'.repeat(40) }), /already used/);
     await assert.rejects(integrationService.transitionGitDelivery(db, { ...integrationFence, deliveryId: versionDelivery.id, event: 'start_push' }), /not yet available/);

@@ -1,3 +1,4 @@
+import { requireCurrentReviews } from "./task-reviews";
 import { captureDeliveryBaseline } from "./trusted-forge";
 import { and, asc, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
@@ -35,6 +36,7 @@ import { createHash } from "node:crypto";
 import { parseTrustedPullRequestUrl, readTrustedPullRequest, readTrustedDirectMerge } from "./trusted-forge";
 
 async function assertWorkflowIntegration(db: Database, requirement: typeof requirements.$inferSelect, link: typeof requirementRepositories.$inferSelect, actor: Actor) {
+  await requireCurrentReviews(db, requirement.id);
   if (!requirement.workflow) return;
   const workflow = requirementWorkflowSchema.parse(requirement.workflow);
   const state = requirement.workflowState ?? {};

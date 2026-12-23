@@ -1,3 +1,4 @@
+import { reviewConfigSchema, reviewDecisionSchema, updateTaskSchema } from '@task-weaver/contracts'
 import { Command, Option } from 'commander'
 import * as readline from 'readline/promises'
 import { get, post, patch, del, ApiError } from '../client.js'
@@ -116,6 +117,27 @@ export function registerTasks(program: Command): void {
     })
 
 
+
+  task
+    .command('review <id>')
+    .description('inspect a review, configure a pending task, or submit an explicit human decision')
+    .option('--configure <json>', 'review configuration JSON')
+    .option('--expected-version <n>', 'observed task version for configuration', Number)
+    .option('--decide <json>', 'decision JSON with expectedVersion and inspected fingerprint')
+    .option('--json', 'output JSON')
+    .action(async (id, opts) => {
+      if (opts.configure && opts.decide) throw new Error('Choose one review operation')
+      const path = `/api/v1/tasks/${id}`
+      if (opts.configure) {
+        if (!opts.expectedVersion) throw new Error('Supply --expected-version from task get')
+        return printJson(await patch(path, updateTaskSchema.parse({
+          review: reviewConfigSchema.parse(JSON.parse(opts.configure)), expectedVersion: opts.expectedVersion,
+        })))
+      }
+      return printJson(opts.decide
+        ? await post(`${path}/review`, reviewDecisionSchema.parse(JSON.parse(opts.decide)))
+        : await get(`${path}/review`))
+    })
 
   task
     .command('get <id>')

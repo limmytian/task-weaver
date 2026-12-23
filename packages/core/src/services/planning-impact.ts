@@ -83,7 +83,7 @@ export async function planningImpact(db: Database, operation: string, call: any[
  * deliberately omitted: event readers may have narrower access than the editor. */
 export async function planningChangeSnapshot(db: Database, operation: string, call: any[]) {
   const fields: Record<string, string[]> = {
-    updateTask: ['title', 'description', 'requirementId', 'executionSliceId', 'assignee', 'assigneeType', 'branchName', 'tags', 'requestedProvider', 'requestedModel'],
+    updateTask: ['review', 'title', 'description', 'requirementId', 'executionSliceId', 'assignee', 'assigneeType', 'branchName', 'tags', 'requestedProvider', 'requestedModel'],
     updateRequirement: ['title', 'description', 'branchName', 'workflow', 'workflowPreset', 'tags', 'status'],
     updateTaskStatus: ['status'],
   };

@@ -1,3 +1,4 @@
+import { reviewerFields, validateReview } from "./review-plan";
 import { createHash } from "node:crypto";
 import { and, desc, eq, gt, inArray, lte } from "drizzle-orm";
 import { type Database, projects, requirements, tasks, taskDependencies, requirementDependencies, planDrafts, activityLog, executionSlices, requirementClaims, documents } from "@task-weaver/db";
@@ -100,6 +101,18 @@ export async function applyPlan(
   const normalized = normalizePlan(input.plan);
   await validateExistingEntities(db, input.plan, normalized, services);
   validateReferences(input.plan, normalized);
+  for (const { task, requirement } of listPlanTasks(input.plan)) {
+    const blockers = normalized.taskDependencies.filter(edge => edge.task === task.key && edge.type === "blocks").map(edge => edge.dependsOn);
+    if (task.review) {
+      if (task.existingId || task.status !== "todo" || task.assignee || task.assigneeType ||
+          blockers.some(key => !requirement.tasks.some(item => item.key === key)))
+        throw new ValidationError("Configure a new pending review using inputs in its requirement and a single reviewer");
+      await validateReview(db, input.plan.projectId, task.review, blockers, task.tags);
+    }
+    if (!task.existingId && task.tags?.includes("worker:integration") &&
+      !requirement.tasks.some(item => blockers.includes(item.key) && (item.review?.kind === "agent" || (!item.review && item.tags?.includes("worker:acceptance")))))
+      throw new ValidationError("Version integration must depend on acceptance with verified Git snapshots");
+  }
   await validateSliceAssignments(db, input.plan, normalized, services);
   await validatePlanDependencyCycles(db, input.plan, normalized);
 
@@ -217,6 +230,12 @@ export async function applyPlan(
         actor,
         dependency.description,
       );
+    }
+
+    for (const { task } of listPlanTasks(input.plan)) {
+      if (!task.review) continue;
+      const review = { ...task.review, reworkTaskIds: task.review.reworkTaskIds.map(key => resolveRef(key, refs.tasks, "task")) };
+      await txDb.update(tasks).set(reviewerFields(review, task.tags)).where(eq(tasks.id, resolveRef(task.key, refs.tasks, "task")));
     }
 
     for (const link of normalized.documentLinks) {

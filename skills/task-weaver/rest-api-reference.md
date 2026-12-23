@@ -236,6 +236,24 @@ DELETE /api/v1/projects/:id
 
 ## Tasks
 
+### Review nodes
+
+Configure a pending project task through `PATCH /tasks/:id` with
+`expectedVersion` and `review` containing `kind` (human or agent),
+`reviewerId`, `criteria`, `reworkTaskIds` and optional `maxRounds` (0–10).
+The task needs blocking inputs. Plan imports use local keys for repair targets.
+
+- `GET /tasks/:id/review` returns the current state, reviewer, ordered checks,
+  input versions, fingerprint, task version and decision history.
+- `POST /tasks/:id/review` accepts the designated human's `expectedVersion`,
+  `fingerprint`, `decision` (accept or changes_requested), `feedback`, boolean
+  `checks` and optional `targets`. A stale or duplicate submission conflicts.
+  AI reviewers must use the fenced Worker inputs and result endpoints.
+
+MCP provides `tw_tasks_update`, `tw_tasks_review` and `tw_tasks_decide_review`
+over both transports. The decision tool takes `id` and a nested `decision`
+object. See [Review tasks](../../docs/task-reviews.md) for examples.
+
 ### List Tasks
 
 ```

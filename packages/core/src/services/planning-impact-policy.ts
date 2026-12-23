@@ -1,6 +1,6 @@
 /** Execution inputs are intentionally separate from display and scheduler metadata. */
 const executionFields: Record<string, readonly string[]> = {
-  updateTask: ['title', 'description', 'requirementId', 'executionSliceId', 'assignee', 'assigneeType', 'branchName', 'tags', 'requestedProvider', 'requestedModel'],
+  updateTask: ['review', 'title', 'description', 'requirementId', 'executionSliceId', 'assignee', 'assigneeType', 'branchName', 'tags', 'requestedProvider', 'requestedModel'],
   updateRequirement: ['title', 'description', 'branchName', 'workflow', 'workflowPreset', 'tags'],
   updateExecutionSlice: ['title', 'description', 'orderIndex', 'allowParallel', 'taskIds'],
 };
