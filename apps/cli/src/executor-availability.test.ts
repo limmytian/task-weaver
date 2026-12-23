@@ -40,3 +40,16 @@ const readline=require('node:readline'); readline.createInterface({input:process
     assert.equal((await queryCodexQuota('local',process.env,file,100)).state,'unknown')
   }finally {rmSync(dir,{recursive:true,force:true})}
 })
+
+test('only exhausted windows for the active quota bucket determine the deadline', () => {
+  const now = new Date('2026-12-23T14:00:00Z')
+  const window = (seconds: number) => ({ usedPercent: 100, resetsAt: now.getTime() / 1000 + seconds })
+  const other = { primary: window(604800) }
+  const codex = { primary: window(9000), secondary: window(86400) }
+  const status = parseCodexQuota({ rateLimitsByLimitId: { other, codex } }, 'local', now)
+  assert.equal(status.resetAt, '2026-12-24T14:00:00.000Z')
+  assert.equal(status.windows.length, 3)
+  assert.equal(parseCodexQuota({ rateLimitsByLimitId: { other, codex: { primary: { usedPercent: 20 } } } }, 'local', now).state, 'available')
+  assert.equal(parseCodexQuota({ rateLimitsByLimitId: { other } }, 'local', now).state, 'unknown')
+  assert.equal(parseCodexQuota({ rateLimitsByLimitId: { codex: { primary: window(10), secondary: { usedPercent: 100 } } } }, 'local', now).resetAt, null)
+})

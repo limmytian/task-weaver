@@ -16,6 +16,7 @@ export async function readThinCooldown(nodeId: string, codexHome: string, now = 
     const info = await lstat(path)
     if (!info.isFile() || info.size > 4096) throw new Error('Invalid worker cooldown')
     const value = JSON.parse(await readFile(path, 'utf8')) as { until?: unknown }
+    if (value.until === null) return 'manual' as const
     if (typeof value.until !== 'number' || !Number.isSafeInteger(value.until)) throw new Error('Invalid worker cooldown')
     return value.until > now ? new Date(value.until).toISOString() : null
   } catch (error) {
@@ -24,18 +25,24 @@ export async function readThinCooldown(nodeId: string, codexHome: string, now = 
   }
 }
 
-export async function writeThinCooldown(nodeId: string, codexHome: string, retryAt: string | null, now = Date.now()) {
+export async function writeThinCooldown(nodeId: string, codexHome: string, retryAt: string | null, now = Date.now(), source: 'preflight' | 'execution' = 'preflight') {
   const { directory, path } = location(nodeId, codexHome)
   await mkdir(directory, { recursive: true, mode: 0o700 })
   if ((await lstat(directory)).isSymbolicLink()) throw new Error('Unsafe worker cooldown path')
   await chmod(directory, 0o700)
   const current = await readThinCooldown(nodeId, codexHome, now)
   const parsed = retryAt ? Date.parse(retryAt) : NaN
-  const until = Math.max(current ? Date.parse(current) : 0, now + 15 * 60000, Number.isFinite(parsed) ? Math.min(parsed, now + 24 * 3600000) : 0)
+  const previous = current && current !== 'manual' ? Date.parse(current) : 0
+  const until = Math.max(previous, parsed > now ? parsed : 0) || null
   const temporary = join(directory, `.${randomUUID()}.tmp`)
   try {
-    await writeFile(temporary, JSON.stringify({ until }) + '\n', { mode: 0o600, flag: 'wx' })
+    await writeFile(temporary, JSON.stringify({ until, observedAt: now, source }) + '\n', { mode: 0o600, flag: 'wx' })
     await rename(temporary, path)
   } finally { await rm(temporary, { force: true }) }
-  return new Date(until).toISOString()
+  return until === null ? null : new Date(until).toISOString()
+}
+
+export async function clearManualCooldown(nodeId: string, codexHome: string) {
+  if (await readThinCooldown(nodeId, codexHome) === 'manual')
+    await rm(location(nodeId, codexHome).path, { force: true })
 }

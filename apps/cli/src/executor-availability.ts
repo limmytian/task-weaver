@@ -19,6 +19,22 @@ export function failureObservation(tool: ExecutorTool, profileId: string, failur
     observedAt: now.toISOString(), staleAt: new Date(now.getTime() + 60_000).toISOString(), resetAt,
     retryAfterSeconds: null, reason: reasons[failure], windows: [] }
 }
+function providerReset(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 253402300799)
+    return new Date(value * 1000).toISOString()
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value)))
+    return new Date(value).toISOString()
+  return null
+}
+
+export function quotaDeadline(observation: ExecutorObservation) {
+  if (observation.state !== 'cooling_down') return null
+  const observed = Date.parse(observation.observedAt)
+  if (observation.resetAt && Date.parse(observation.resetAt) > observed) return observation.resetAt
+  const retry = observation.retryAfterSeconds
+  return retry && retry > 0 ? new Date(observed + retry * 1000).toISOString() : null
+}
+
 const codes: Record<string, ExecutorFailure> = {
   rate_limit_exceeded: 'rate_limited', rate_limit_error: 'rate_limited', rate_limit: 'rate_limited',
   usage_limit_reached: 'quota_exhausted', usage_limit_exceeded: 'quota_exhausted', insufficient_quota: 'quota_exhausted', quota_exceeded: 'quota_exhausted',
@@ -35,7 +51,7 @@ export function classifyExecutorLine(tool: ExecutorTool, line: string, stream: '
     const code = typeof error === 'object' ? error?.code ?? error?.type ?? error?.codex_error_info : event.code ?? event.subtype
     if (typeof code === 'string' && codes[code]) {
       const retry = error?.retry_after ?? event.retryAfterSeconds
-      return { failure: codes[code], source: 'structured_error' as const, retryAfterSeconds: typeof retry === 'number' && retry >= 0 && retry <= 604800 ? retry : null }
+      return { failure: codes[code], source: 'structured_error' as const, resetAt: providerReset(error?.resets_at ?? error?.resetsAt ?? error?.reset_at ?? error?.resetAt), retryAfterSeconds: typeof retry === 'number' && retry >= 0 && retry <= 604800 ? retry : null }
     }
     // Codex exec can report only a message in a terminal error envelope.
     const message = typeof error === 'object' ? error?.message : typeof error === 'string' ? error : event.message
@@ -75,7 +91,7 @@ export class ExecutorSignalCollector {
   private line(stream: 'stdout' | 'stderr', line: string) {
     const signal = classifyExecutorLine(this.tool, line, stream)
     if (!signal || this.observation) return
-    this.observation = failureObservation(this.tool, this.profileId, signal.failure, signal.source)
+    this.observation = failureObservation(this.tool, this.profileId, signal.failure, signal.source, new Date(), 'resetAt' in signal ? signal.resetAt : null)
     if ('retryAfterSeconds' in signal) this.observation.retryAfterSeconds = signal.retryAfterSeconds ?? null
     this.onBlocked?.(this.observation)
   }
@@ -84,23 +100,27 @@ export class ExecutorSignalCollector {
 
 export function parseCodexQuota(result: any, profileId: string, now = new Date()): ExecutorObservation {
   const windows: ExecutorObservation['windows'] = []
-  const buckets = result.rateLimitsByLimitId ?? (result.rateLimits ? { [result.rateLimits.limitId ?? 'codex']: result.rateLimits } : {})
+  const buckets = { ...(result.rateLimitsByLimitId ?? {}) }
+  if (result.rateLimits) buckets[result.rateLimits.limitId ?? 'codex'] ??= result.rateLimits
   for (const [bucket, value] of Object.entries(buckets).slice(0,32)) {
     for (const window of ['primary','secondary'] as const) {
       const w = (value as any)?.[window]
       if (!w) continue
       const percent = typeof w.usedPercent === 'number' && w.usedPercent >= 0 && w.usedPercent <= 100 ? w.usedPercent : null
-      const resetAt = Number.isSafeInteger(w.resetsAt) && w.resetsAt > 0 && w.resetsAt < 253402300799 ? new Date(w.resetsAt * 1000).toISOString() : null
+      const resetAt = providerReset(w.resetsAt)
       windows.push({ bucket: bucket.slice(0,100), window, usedPercent: percent, remainingPercent: percent === null ? null : 100-percent,
         durationMinutes: Number.isSafeInteger(w.windowDurationMins) && w.windowDurationMins > 0 ? w.windowDurationMins : null, resetAt })
     }
   }
-  const exhausted = windows.filter(w => w.usedPercent === 100 && (!w.resetAt || Date.parse(w.resetAt) > now.getTime()))
+  // The default snapshot identifies the active limit. Keep other buckets for display only.
+  const active = result.rateLimits?.limitId ?? 'codex'
+  const applicable = windows.filter(w => w.bucket === active)
+  const exhausted = applicable.filter(w => w.usedPercent === 100 && (!w.resetAt || Date.parse(w.resetAt) > now.getTime()))
   return { ...failureObservation('codex',profileId,'unknown_failure','status_query',now),
     source:'status_query', confidence:'high', authenticationMode:'subscription', failure: exhausted.length ? 'quota_exhausted' : null,
-    state: exhausted.length ? 'cooling_down' : windows.length && windows.every(w=>w.usedPercent !== null && (!w.resetAt || Date.parse(w.resetAt) > now.getTime())) ? 'available' : 'unknown',
+    state: exhausted.length ? 'cooling_down' : applicable.length && applicable.every(w=>w.usedPercent !== null && (!w.resetAt || Date.parse(w.resetAt) > now.getTime())) ? 'available' : 'unknown',
     resetAt: exhausted.length && exhausted.every(w=>w.resetAt) ? exhausted.map(w=>w.resetAt!).sort().at(-1)! : null,
-    reason: exhausted.length ? reasons.quota_exhausted : windows.length ? 'Provider quota windows reported; model-to-bucket mapping is not assumed.' : 'Provider returned no quota windows.', windows }
+    reason: exhausted.length ? reasons.quota_exhausted : applicable.length ? 'Provider quota windows reported.' : windows.length ? 'Applicable quota bucket is unknown.' : 'Provider returned no quota windows.', windows }
 }
 
 /** Read-only JSON-RPC. No thread, turn, model prompt, credential scraping or reset-credit redemption. */

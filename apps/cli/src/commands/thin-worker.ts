@@ -39,6 +39,7 @@ export function registerThinWorker(program: Command) {
     .option('--requirement <id>', 'restrict acquisition to one requirement')
     .requiredOption('--model <model>', 'Codex model')
     .option('--think <effort>', 'Codex reasoning effort', 'low')
+    .option('--refresh-quota', 'check a local quota block with no known reset once at startup')
     .option('--once', 'process at most one task')
     .option('--git-name <name>', 'signoff name for task Git delivery')
     .option('--git-email <email>', 'signoff email for task Git delivery')
@@ -69,17 +70,19 @@ export function registerThinWorker(program: Command) {
       try {
         do {
           activity = { activity: 'checking' }
-          const outcome = await runThinOnce({ config, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
+          const outcome = await runThinOnce({ config, refreshQuota: options.refreshQuota, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
+          options.refreshQuota = false
           printJson(outcome)
           activity = outcome.state === 'cooldown' || outcome.state === 'attention' ? { activity: outcome.state, reason: outcome.reason, retryAt: outcome.retryAt } : { activity: 'idle' }
           await reporting
           await reportPresence().catch(() => { console.warn('Worker presence update failed; current attempt lease is managed separately') })
           if (options.once && ['attention', 'cooldown'].includes(outcome.state)) process.exitCode = 1
           if (options.once || controller.signal.aborted) break
-          const requested = outcome.state === 'cooldown' && outcome.retryAt ? Date.parse(outcome.retryAt) - Date.now() : outcome.state === 'cooldown' ? 15 * 60000 : poll * 1000
-          const wait = Math.max(poll * 1000, Math.min(24 * 3600000, requested))
-          if (outcome.state === 'cooldown') await delay(wait, undefined, { signal: controller.signal }).catch(() => undefined)
-          else await wake!.wait(wait, controller.signal)
+          if (outcome.state === 'cooldown') {
+            // Long waits re-read local state only. Queue events cannot trigger a quota probe.
+            const wait = outcome.retryAt ? Math.max(0, Date.parse(outcome.retryAt) - Date.now()) : poll * 1000
+            await delay(Math.min(86400000, wait), undefined, { signal: controller.signal }).catch(() => undefined)
+          } else await wake!.wait(poll * 1000, controller.signal)
         } while (!controller.signal.aborted)
       } finally {
         clearInterval(presenceTimer)

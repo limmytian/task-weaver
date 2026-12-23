@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ApiError, ApiTransportError, request } from './client.js'
 import type { Config } from './config.js'
-import { ExecutorSignalCollector, queryCodexQuota } from './executor-availability.js'
+import { ExecutorSignalCollector, queryCodexQuota, quotaDeadline } from './executor-availability.js'
 import { CodexUsageCollector, unknownUsage } from './agent-usage.js'
 import type { AgentUsageSummary } from '@task-weaver/contracts'
 import { ThinSandboxDiagnostic } from './thin-sandbox-diagnostic.js'
@@ -14,7 +14,7 @@ import { buildAiEnvironment } from './repository-credentials.js'
 import { normalizeRequirementRepositoryEntries, provisionThinWorkspace, verifyThinWorkspaceBaselines } from './repository-workspace.js'
 import { deliverThinVersion, type ThinIntegrationSource } from './thin-version-integration.js'
 import { deliverThinGitRepository } from './thin-git-orchestrator.js'
-import { readThinCooldown, writeThinCooldown } from './thin-worker-cooldown.js'
+import { clearManualCooldown, readThinCooldown, writeThinCooldown } from './thin-worker-cooldown.js'
 import { applyThinDeliveries, captureThinPatches, packageThinArtifacts, publishThinArtifact } from './thin-workspace-artifacts.js'
 import { workerAcceptanceDecisionSchema, workerPlanSchema } from '@task-weaver/contracts'
 
@@ -24,7 +24,7 @@ interface ThinLane { attempt: ThinAttempt | null; task: ThinTask | null; token?:
 export type ThinOnceOutcome = { state: 'empty' | 'completed' | 'attention' | 'cooldown'; taskId?: string; attemptId?: string; reason?: string; workspacePath?: string; retryAt?: string | null; usage?: 'known' | 'unknown' }
 export interface ThinExecutor {
   preflight(environment: NodeJS.ProcessEnv): Promise<{ blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
-  execute(input: { prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ ok: boolean; reason: string; quotaBlocked: boolean; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
+  execute(input: { prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
 }
 
 async function readBoundedJson(path: string, limit: number) {
@@ -51,7 +51,7 @@ export function codexThinExecutor(): ThinExecutor {
       const version = await runCommand('codex', ['--version'], { env: environment, timeoutMs: 5000, maxOutputBytes: 1024 })
       if (!version.ok) return { blocked: true, reason: 'Codex is unavailable', retryAt: null }
       const observation = await queryCodexQuota(createHash('sha256').update(environment.CODEX_HOME ?? 'codex').digest('hex'), environment)
-      return { blocked: observation.state === 'cooling_down' || observation.state === 'action_required', reason: observation.reason, retryAt: observation.resetAt, usage: observation.windows.length ? 'known' : 'unknown' }
+      return { blocked: observation.state !== 'available', reason: observation.reason, retryAt: observation.resetAt, usage: observation.state === 'unknown' ? 'unknown' : 'known' }
     },
     async execute(input) {
       const controller = new AbortController()
@@ -62,14 +62,19 @@ export function codexThinExecutor(): ThinExecutor {
       const args = ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, input.prompt]
       const result = await runCommand('codex', args, { cwd: input.cwd, env: input.environment, signal, timeoutMs: input.timeoutMs, maxOutputBytes: 0, onStdout: chunk => { collector.push('stdout', chunk); diagnostic.push(chunk); tokenUsage.push(chunk) }, onStderr: chunk => collector.push('stderr', chunk) })
       const observation = collector.finish()
-      return { ok: result.ok && !observation, reason: observation?.reason ?? (result.timedOut ? 'Executor timed out' : input.signal.aborted ? 'Execution authority or connection ended' : result.ok ? 'Executor completed' : 'Executor exited without a usable result'), quotaBlocked: observation?.state === 'cooling_down' || observation?.state === 'action_required', diagnostic: diagnostic.finish(), tokenUsage: tokenUsage.finish(result.ok && !observation) }
+      let retryAt = observation && quotaDeadline(observation)
+      if (observation?.state === 'cooling_down' && !retryAt && !input.signal.aborted) {
+        const status = await queryCodexQuota(observation.profileId, input.environment)
+        retryAt = quotaDeadline(status)
+      }
+      return { retryAt, ok: result.ok && !observation, reason: observation?.reason ?? (result.timedOut ? 'Executor timed out' : input.signal.aborted ? 'Execution authority or connection ended' : result.ok ? 'Executor completed' : 'Executor exited without a usable result'), quotaBlocked: observation?.state === 'cooling_down' || observation?.state === 'action_required', diagnostic: diagnostic.finish(), tokenUsage: tokenUsage.finish(result.ok && !observation) }
     },
   }
 }
 
 export type ThinWorkerPhase = 'preflight' | 'acquiring' | 'preparing' | 'executing' | 'publishing'
 
-export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
+export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; refreshQuota?: boolean; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
   if (!options.config.apiKey || !options.config.nodeId) throw new Error('Thin worker requires an API key and node identity')
   const credential = { apiUrl: options.config.apiUrl, apiKey: options.config.apiKey }
   const workerId = options.workerId ?? randomUUID()
@@ -86,14 +91,21 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
     await options.onPhase?.('preflight')
     const codexHome = environment.CODEX_HOME ?? ''
     const cooldown = await readThinCooldown(options.config.nodeId, codexHome)
-    if (cooldown) return { state: 'cooldown', reason: 'Executor is cooling down', retryAt: cooldown, usage: 'unknown' }
+    if (cooldown === 'manual' && !options.refreshQuota)
+      return { state: 'cooldown', reason: 'Automatic checks paused. Restart with --refresh-quota after checking quota and credentials.', retryAt: null, usage: 'unknown' }
+    if (cooldown && cooldown !== 'manual') return { state: 'cooldown', reason: 'Executor is cooling down', retryAt: cooldown, usage: 'unknown' }
     const preflight = await executor.preflight(environment)
     const usage = preflight.usage ?? 'unknown'
     if (preflight.blocked) return { state: 'cooldown', reason: preflight.reason, retryAt: await writeThinCooldown(options.config.nodeId, codexHome, preflight.retryAt), usage }
+    if (cooldown === 'manual') {
+      if (usage !== 'known') return { state: 'cooldown', reason: 'Quota recovery could not be verified', retryAt: null, usage }
+      await clearManualCooldown(options.config.nodeId, codexHome)
+    }
     await options.onPhase?.('acquiring')
     const lane = await request<ThinLane>('POST', '/api/v1/thin-workers/acquire', { projectId: options.projectId, ...(options.requirementId ? { requirementId: options.requirementId } : {}), workerId, nodeId: options.config.nodeId, executor: 'codex', model: options.model, durationSeconds: 120 }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
     if (!lane.attempt || !lane.task || !lane.token) return { state: 'empty', usage }
     const attempt = lane.attempt, task = lane.task, fence = { attemptId: attempt.id, workerId, token: lane.token }
+    let blockedExecution: { reason: string; retryAt: string | null } | undefined
     const execute = async (input: Parameters<ThinExecutor['execute']>[0]) => {
       const processId = randomUUID(), startedAt = new Date().toISOString()
       const report = async (revision: number, outcome: 'running' | 'succeeded' | 'failed', summary: AgentUsageSummary, endedAt: string | null) => {
@@ -105,6 +117,10 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       }
       await report(0, 'running', unknownUsage(), null)
       const result = await executor.execute(input)
+      if (result.quotaBlocked) {
+        const retryAt = await writeThinCooldown(options.config.nodeId!, codexHome, result.retryAt ?? null, Date.now(), 'execution')
+        blockedExecution = { reason: result.reason, retryAt }
+      }
       await report(1, result.ok ? 'succeeded' : 'failed', result.tokenUsage ?? unknownUsage(), new Date().toISOString())
       return result
     }
@@ -114,13 +130,14 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       if (inFlight || controller.signal.aborted) return
       inFlight = heartbeat().catch(() => { controller.abort(new Error('Attempt heartbeat failed; inspect preserved workspace')) }).finally(() => { inFlight = undefined })
     }, options.heartbeatIntervalMs ?? 30000)
-    const finish = async (reason: string, quotaBlocked = false): Promise<ThinOnceOutcome> => {
+    const finish = async (reason: string): Promise<ThinOnceOutcome> => {
+      if (blockedExecution) reason = blockedExecution.reason
       const handoff = workspacePath ? `${reason}. Local workspace on ${options.config.nodeId}: ${workspacePath}` : reason
       if (!controller.signal.aborted) {
         try { await request('POST', '/api/v1/thin-workers/release', { ...fence, resultKey: randomUUID(), reason: handoff }, { credential, signal: AbortSignal.timeout(10000) }) } catch { /* The lease may have expired or the release may have committed. */ }
       }
-      const retryAt = quotaBlocked ? await writeThinCooldown(options.config.nodeId!, codexHome, null) : undefined
-      return { state: quotaBlocked ? 'cooldown' : 'attention', taskId: task.id, attemptId: attempt.id, reason: handoff, workspacePath, retryAt, usage }
+      const retryAt = blockedExecution?.retryAt
+      return { state: blockedExecution ? 'cooldown' : 'attention', taskId: task.id, attemptId: attempt.id, reason: handoff, workspacePath, retryAt, usage }
     }
     try {
       await options.onPhase?.('preparing')
@@ -204,7 +221,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       const prompt = `You are executing one bounded Task Weaver task. Work only in this isolated workspace. Do not use TW credentials, push, merge, commit, or perform external side effects. Leave repository changes uncommitted and write a concise result.md at the workspace root describing changes, verification and limitations. Do not claim completion without evidence.\nRequirement: ${requirement.title}\n${requirement.description ?? ''}\nTask: ${task.title}\n${task.description ?? ''}\nWorkspace: ${workspace.rootPath}\nRepository manifest: ${workspace.manifestPath}${planInstructions}${acceptanceInstructions}`
       await options.onPhase?.('executing')
       const execution = await execute({ prompt, cwd: workspace.rootPath, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
-      if (!execution.ok || controller.signal.aborted) return finish(execution.reason, execution.quotaBlocked)
+      if (!execution.ok || controller.signal.aborted) return finish(execution.reason)
       await options.onPhase?.('publishing')
       await heartbeat()
       if (coordinator) {
