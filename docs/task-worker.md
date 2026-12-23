@@ -69,3 +69,6 @@ drawing conclusions; no money or inferred productivity gain is reported.
 See [the maintained Chinese guide](task-worker.zh-CN.md).
 
 See [Worker execution resources](worker-resources.md) for shared quota, reserves and Cockpit bindings.
+
+Use [day plans](day-plans.md) to preview and confirm a task selection, limit retries
+and review repairs, pause unattended execution and inspect the results later.

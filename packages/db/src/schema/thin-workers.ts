@@ -1,4 +1,4 @@
-import { boolean, index, jsonb, uniqueIndex, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { integer, boolean, index, jsonb, uniqueIndex, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects';
 
 type Window = { minutes: number | null; remaining: number | null; resetAt: string | null };
@@ -34,6 +34,7 @@ export const thinWorkers = pgTable('thin_workers', {
   nodeId: text('node_id').notNull(),
   quotaId: uuid('quota_id').references(() => workerQuotaSources.id, { onDelete: 'set null' }),
   model: text('model'),
+  capabilities: jsonb('capabilities').$type<{ resident: boolean; signoff: boolean; git: boolean; files: boolean; requirementId?: string }>(),
   canExecute: boolean('can_execute').notNull().default(false),
   heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }).notNull().defaultNow(),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
@@ -42,3 +43,18 @@ export const thinWorkers = pgTable('thin_workers', {
   activityReason: text('activity_reason'),
   retryAt: timestamp('retry_at', { withTimezone: true }),
 }, table => [index('thin_worker_quota').on(table.quotaId), index('idx_thin_workers_project_heartbeat').on(table.projectId, table.heartbeatAt)]);
+
+export const dayPlans = pgTable('day_plans', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  paused: boolean('paused').notNull().default(false),
+  revision: integer('revision').notNull().default(1),
+  taskIds: uuid('task_ids').array().notNull(),
+  requirements: jsonb('requirements').$type<Record<string, number>>().notNull(),
+  snapshots: jsonb('snapshots').$type<Record<string, { signature: string; reason: string; retryAt: string | null }>>().notNull(),
+  retries: integer('retries').notNull(),
+  repairs: integer('repairs').notNull(),
+}, table => [index('day_plans_project').on(table.projectId, table.createdAt)]);

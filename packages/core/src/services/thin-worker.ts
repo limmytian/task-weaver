@@ -1,5 +1,8 @@
+import { workerReceiptSchema } from '@task-weaver/contracts';
+import { acquisitionChecks, capabilityIssue, inlineOnlyReview } from './acquisition';
+import { dayPlans } from '@task-weaver/db';
 import { resolveExecution } from '@task-weaver/contracts';
-import { assertReviews, recordReview, reviewsSatisfied, reviewState } from './task-reviews';
+import { assertReviews, recordReview, reviewState } from './task-reviews';
 import { taskReviews } from '@task-weaver/db';
 import { workerQuotaSources } from '@task-weaver/db';
 import { quotaActionSchema, quotaCheckSchema, quotaSuspendSchema } from '@task-weaver/contracts';
@@ -28,31 +31,6 @@ function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
   return JSON.stringify(value);
-}
-
-function acquisitionChecks(actorId: string, model?: string, continuing = false) {
-  const fresh = [
-    [sql`NOT EXISTS (SELECT 1 FROM worker_attempts wa WHERE wa.task_id = t.id AND wa.status IN ('running', 'attention'))`, 'Task already has an active or unresolved worker attempt'],
-    [sql`t.status = 'todo'`, 'Task must be in To Do to acquire'],
-  ] as const;
-  return [
-    ...continuing ? [] : fresh,
-    [sql`r.status IN ('approved', 'in_progress')`, 'Requirement must be approved or in progress'],
-    [reviewsSatisfied(sql`t.id`), 'Upstream acceptance is missing or stale'],
-    [sql`(t.review IS NULL OR (t.review->>'kind' = 'agent' AND t.review->>'reviewerId' = ${actorId}
-      AND 'worker:acceptance' = ANY(t.tags)))`, 'Only the configured reviewer can execute this task'],
-    [sql`(t.assignee IS NULL OR (t.assignee_type = 'agent' AND t.assignee = ${actorId}))`, 'Task is assigned to another actor'],
-    [sql`NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id = d.depends_on_task_id WHERE d.task_id = t.id AND d.type = 'blocks' AND b.status <> 'done')`, 'Task has unfinished blocking dependencies'],
-    [sql`NOT EXISTS (SELECT 1 FROM requirement_dependencies d JOIN requirements b ON b.id = d.depends_on_requirement_id WHERE d.requirement_id = r.id AND d.type = 'blocks' AND b.status NOT IN ('done', 'cancelled'))`, 'Requirement has unfinished blocking dependencies'],
-    [sql`NOT EXISTS (SELECT 1 FROM execution_controls ec WHERE ec.id = (SELECT latest.id FROM execution_controls latest WHERE latest.requirement_id = r.id ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1) AND ec.phase <> 'resumed')`, 'Requirement execution requires review or recovery'],
-    [sql`(t.requested_provider IS NULL OR t.requested_provider = 'codex')`, 'Task requires a different executor'],
-    [sql`(t.requested_model IS NULL OR t.requested_model = ${model ?? null})`, 'Task requires a matching model'],
-    [sql`NOT EXISTS (SELECT 1 FROM unnest(COALESCE(t.tags, ARRAY[]::text[])) tag WHERE tag LIKE 'capability:%' OR tag LIKE 'capability-any:%')`, 'Task requires capabilities this worker cannot provide'],
-    [sql`(NOT EXISTS (SELECT 1 FROM unnest(COALESCE(t.tags, ARRAY[]::text[])) tag WHERE tag LIKE 'executor:%' OR tag LIKE 'tool:%') OR 'executor:codex' = ANY(COALESCE(t.tags, ARRAY[]::text[])) OR 'tool:codex' = ANY(COALESCE(t.tags, ARRAY[]::text[])))`, 'Task requires different executor or tool tags'],
-    [sql`NOT EXISTS (SELECT 1 FROM requirement_claims rc WHERE rc.requirement_id = r.id)`, 'Requirement has a legacy claim that requires inspection'],
-    [sql`NOT EXISTS (SELECT 1 FROM task_claims tc WHERE tc.task_id = t.id)`, 'Task has a legacy claim that requires inspection'],
-    [sql`NOT EXISTS (SELECT 1 FROM ti_agent_runs tr WHERE tr.task_id = t.id AND tr.status IN ('queued', 'running', 'in_review'))`, 'Task has queued or unresolved Ti execution'],
-  ] as const;
 }
 
 // Legacy integration covered the entire requirement. Explicit gates instead
@@ -131,13 +109,20 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
       const inputIds = context.inputs.map(item => item.outputId).sort();
       await tx.update(workerAttempts).set({ result: { ...attempt.result, inputIds } }).where(eq(workerAttempts.id, attempt.id));
     }
-    return context;
+    const parent = await tx.query.requirements.findFirst({ where: eq(requirements.id, attempt.requirementId) });
+    const plan = parent?.dayPlanId ? await tx.query.dayPlans.findFirst({ where: eq(dayPlans.id, parent.dayPlanId) }) : null;
+    if (plan) await tx.update(workerAttempts).set({ dayPlanId: plan.id }).where(eq(workerAttempts.id, attempt.id));
+    return { ...context, retries: plan?.retries ?? 3 };
   }
   const acquireTask = async (
     tx: Database,
     authority: Authority,
     input: Omit<z.output<typeof workerAcquireSchema>, 'executor' | 'model'> & { taskId?: string; model?: string },
   ) => {
+    await tx.update(workerAttempts).set({ status: 'attention', completedAt: sql`clock_timestamp()`,
+      result: { outcome: 'interrupted', summary: 'Lost worker lease. Inspect the workspace and any external effects.' } })
+      .where(and(eq(workerAttempts.workerId, input.workerId), eq(workerAttempts.credentialId, context.credential.id),
+        eq(workerAttempts.projectId, input.projectId), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} <= clock_timestamp()`));
     const [running] = await tx.select({ id: workerAttempts.id }).from(workerAttempts).where(and(eq(workerAttempts.workerId, input.workerId), eq(workerAttempts.status, 'running')));
     if (running) throw new ConflictError('Worker already has an unresolved attempt', 0);
 
@@ -155,6 +140,10 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         sql`${workerAttempts.result}->>'quotaId' = ${source.id} AND ${workerAttempts.result}->>'outcome' = 'quota' AND ${workerAttempts.result}->>'paused' = 'false'`
       )).orderBy(workerAttempts.createdAt).for('update');
       for (const wait of waits) {
+        if (wait.dayPlanId) {
+          const plan = await tx.query.dayPlans.findFirst({ where: eq(dayPlans.id, wait.dayPlanId) });
+          if (!plan || plan.paused) continue;
+        }
         if (!wait.result || wait.result.model !== input.model || !wait.result.resumable) continue;
         await requireResource(tx, authority, 'task', wait.taskId, 'execution.run');
         await requireResource(tx, authority, 'task', wait.taskId, 'resource.write');
@@ -177,18 +166,34 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         return { ...await bindInputs(tx, authority, task!, attempt!), attempt: publicAttempt(attempt!), task, token, resumedFrom: wait.id };
       }
     }
-    const [candidate] = await tx.execute(sql`
+    const candidates = await tx.execute(sql`
       SELECT t.id AS task_id, r.plan_revision FROM ${tasks} t JOIN ${requirements} r ON r.id = t.requirement_id
       WHERE t.project_id = ${input.projectId} AND t.scope = 'project' AND r.project_id = ${input.projectId}
         ${input.requirementId ? sql`AND r.id = ${input.requirementId}` : sql``}
         ${input.taskId ? sql`AND t.id = ${input.taskId}` : sql`AND ${sql.join(checks.map(([condition]) => condition), sql` AND `)}`}
       ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, t.created_at, t.id
-      LIMIT 1 FOR UPDATE OF r, t
+      ${binding?.capabilities && !input.taskId ? sql`` : sql`LIMIT 1`}
     `) as unknown as Array<{ task_id: string; plan_revision: number }>;
+    let candidate: (typeof candidates)[number] | undefined = candidates[0];
+    if (!input.taskId && binding?.capabilities) {
+      candidate = undefined;
+      for (const item of candidates) {
+        const task = await tx.query.tasks.findFirst({ where: eq(tasks.id, item.task_id), with: { requirement: true } });
+        if (!task?.requirement) continue;
+        const links = await tx.query.requirementRepositories.findMany({ where: eq(requirementRepositories.requirementId, task.requirement.id) });
+        const inline = task.tags?.includes('worker:acceptance') && await inlineOnlyReview(tx, task.id);
+        const plan = resolveExecution(task, task.requirement, inline ? [] : links);
+        if (plan.blocker || await capabilityIssue(tx, authority, binding, task, plan, links)) continue;
+        candidate = item;
+        break;
+      }
+    }
     if (!candidate) {
       if (input.taskId) throw new NotFoundError('Resource not found');
       return { attempt: null, task: null, token: undefined };
     }
+    await tx.execute(sql`SELECT t.id FROM tasks t JOIN requirements r ON r.id = t.requirement_id
+      WHERE t.id = ${candidate.task_id} AND t.project_id = ${input.projectId} FOR UPDATE OF r, t`);
     await requireResource(tx, authority, 'task', candidate.task_id, 'execution.run');
     await requireResource(tx, authority, 'task', candidate.task_id, 'resource.write');
     // Recheck under the requirement and task locks with a fresh snapshot of blockers and attempts.
@@ -648,7 +653,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const activity = input.activity ?? 'unknown';
         const activityReason = input.reason ? safeText(input.reason, 1000) : null;
         const retryAt = input.retryAt ? new Date(input.retryAt) : null;
-        const [row] = await tx.insert(thinWorkers).values({ id: input.workerId, projectId: input.projectId, actorId: authority.actor.id, credentialId: context.credential.id, nodeId: input.nodeId, activity, activityReason, retryAt }).onConflictDoUpdate({ target: thinWorkers.id, set: { heartbeatAt: sql`clock_timestamp()`, stoppedAt: null, activity, activityChangedAt: sql`CASE WHEN ${thinWorkers.activity} IS DISTINCT FROM ${activity} THEN clock_timestamp() ELSE ${thinWorkers.activityChangedAt} END`, activityReason, retryAt }, setWhere: and(eq(thinWorkers.projectId, input.projectId), eq(thinWorkers.actorId, authority.actor.id), eq(thinWorkers.credentialId, context.credential.id), eq(thinWorkers.nodeId, input.nodeId)) }).returning();
+        const [row] = await tx.insert(thinWorkers).values({ id: input.workerId, projectId: input.projectId, actorId: authority.actor.id, credentialId: context.credential.id, nodeId: input.nodeId, capabilities: input.capabilities, activity, activityReason, retryAt }).onConflictDoUpdate({ target: thinWorkers.id, set: { heartbeatAt: sql`clock_timestamp()`, stoppedAt: null, capabilities: input.capabilities, activity, activityChangedAt: sql`CASE WHEN ${thinWorkers.activity} IS DISTINCT FROM ${activity} THEN clock_timestamp() ELSE ${thinWorkers.activityChangedAt} END`, activityReason, retryAt }, setWhere: and(eq(thinWorkers.projectId, input.projectId), eq(thinWorkers.actorId, authority.actor.id), eq(thinWorkers.credentialId, context.credential.id), eq(thinWorkers.nodeId, input.nodeId)) }).returning();
         if (!row) throw new ConflictError('Worker identity belongs to another registration', 0);
         return { workerId: row.id, nodeId: row.nodeId, heartbeatAt: row.heartbeatAt };
       });
@@ -754,6 +759,22 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         return report;
       });
     },
+    async receipt(db: Database, raw: z.input<typeof workerReceiptSchema>) {
+      const input = workerReceiptSchema.parse(raw);
+      return transact(db, async (tx, authority) => {
+        requireWorker(authority);
+        const attempt = await tx.query.workerAttempts.findFirst({ where: eq(workerAttempts.id, input.attemptId) });
+        if (!attempt || attempt.actorId !== authority.actor.id || attempt.credentialId !== context.credential.id ||
+            attempt.workerId !== input.workerId || attempt.tokenHash !== digest(input.token)) throw new AuthorizationError();
+        await requireResource(tx, authority, 'task', attempt.taskId, 'execution.run');
+        if (attempt.resultKey === input.resultKey) {
+          const task = await tx.query.tasks.findFirst({ where: eq(tasks.id, attempt.taskId), columns: { status: true } });
+          return { committed: true, task };
+        }
+        if (attempt.status !== 'running' || attempt.expiresAt <= clock()) throw new ConflictError('Lease no longer current', attempt.planRevision);
+        return { committed: false };
+      });
+    },
     async heartbeat(db: Database, raw: z.input<typeof workerHeartbeatSchema>) {
       const input = workerHeartbeatSchema.parse(raw);
       return transact(db, async (tx, authority) => {
@@ -763,7 +784,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         await requireResource(tx, authority, 'task', existing.taskId, 'execution.run');
         const project = await lockProject(tx, existing.projectId);
         if (project.workerMode !== 'thin') throw new AuthorizationError();
-        const [updated] = await tx.update(workerAttempts).set({ heartbeatAt: sql`clock_timestamp()`, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).where(and(eq(workerAttempts.id, input.attemptId), eq(workerAttempts.workerId, input.workerId), eq(workerAttempts.tokenHash, digest(input.token)), eq(workerAttempts.actorId, authority.actor.id), eq(workerAttempts.credentialId, context.credential.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`, sql`EXISTS (SELECT 1 FROM requirements r WHERE r.id = ${workerAttempts.requirementId} AND r.plan_revision = ${workerAttempts.planRevision} AND r.status IN ('approved', 'in_progress'))`)).returning();
+        const [updated] = await tx.update(workerAttempts).set({ reconnects: sql`greatest(${workerAttempts.reconnects}, ${input.reconnects ?? 0})`, heartbeatAt: sql`clock_timestamp()`, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).where(and(eq(workerAttempts.id, input.attemptId), eq(workerAttempts.workerId, input.workerId), eq(workerAttempts.tokenHash, digest(input.token)), eq(workerAttempts.actorId, authority.actor.id), eq(workerAttempts.credentialId, context.credential.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`, sql`EXISTS (SELECT 1 FROM requirements r WHERE r.id = ${workerAttempts.requirementId} AND r.plan_revision = ${workerAttempts.planRevision} AND r.status IN ('approved', 'in_progress'))`)).returning();
         if (!updated) throw new ConflictError('Attempt expired or authority changed', 0);
         return publicAttempt(updated);
       });

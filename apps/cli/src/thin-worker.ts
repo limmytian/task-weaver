@@ -1,7 +1,9 @@
+import { reconnect, reconnectDelay, transient } from './worker-reconnect.js'
 import { gatewayQuota, gatewayScope, localQuota, startResponsesBridge } from './cockpit.js'
 import { workerResourceSchema, type WorkerResource } from '@task-weaver/contracts'
 import { fingerprint, quotaReport, readCheckpoint, saveCheckpoint, sharedPreflight, type QuotaReport } from './thin-quota.js'
 import type { CompositeWorkspace } from './repository-workspace.js'
+import { setTimeout as waitForRetry } from 'node:timers/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, open, rm, stat, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
@@ -25,6 +27,7 @@ import { workerAcceptanceDecisionSchema, workerPlanSchema } from '@task-weaver/c
 interface ThinAttempt { id: string; workerId: string; requirementId: string; taskId: string; planRevision: number }
 interface ThinTask { review?: { criteria: string[]; reworkTaskIds: string[] } | null; id: string; title: string; description: string | null; requirementId: string; tags: string[] | null }
 interface ThinLane {
+  retries?: number
   preview?: ReturnType<typeof import('@task-weaver/contracts').resolveExecution>
   inputs?: unknown[]
   requirement?: { title: string; description: string | null; workflow?: { worktreeMode: string; delivery: { method: string } } }
@@ -136,7 +139,12 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       const binding = selected && selected.kind !== 'cockpit_api' ? selected.source : options.quotaSource ?? process.env.TW_QUOTA_SOURCE
       const source = gateway?.source ?? fingerprint(selected?.kind === 'cockpit_local' ? ['cockpit_local', binding] : binding ? ['shared', binding] : ['local', options.config.nodeId, codexHome])
       const status = await sharedPreflight({ projectId: options.projectId, workerId, nodeId: options.config.nodeId, source, refresh: options.refreshQuota,
-        kind: selected?.kind, alias: selected?.alias, model: options.model, canExecute: selected?.kind !== 'cockpit_local' || selected.executeWithNative }, credential, executor, environment, controller.signal)
+        kind: selected?.kind, alias: selected?.alias, model: options.model, canExecute: selected?.kind !== 'cockpit_local' || selected.executeWithNative }, credential, executor, environment, controller.signal).catch(error => {
+          // Leave probe ownership and scheduling with the quota coordinator.
+          if (!transient(error) || controller.signal.aborted) throw error
+          return { blocked: true as const, reason: 'Quota check unavailable. Waiting for the next scheduled check.',
+            usage: 'unknown' as const, retryAt: new Date(Date.now() + 30000).toISOString(), quotaId: undefined }
+        })
       if (status.blocked) return { state: 'cooldown', reason: status.reason, retryAt: status.retryAt, usage: status.usage }
       quotaId = status.quotaId
       usage = status.usage
@@ -198,7 +206,28 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       return result
     }
     let workspacePath: string | undefined
-    const heartbeat = async () => { await request('POST', '/api/v1/thin-workers/heartbeat', { ...fence, durationSeconds: 120 }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) }) }
+    let reconnects = 0
+    const heartbeat = async () => {
+      await reconnect(() => request('POST', '/api/v1/thin-workers/heartbeat', { ...fence, durationSeconds: 120, reconnects },
+        { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) }), controller.signal,
+        Math.max(0, (lane.retries ?? 3) - reconnects), () => { reconnects++ })
+    }
+    async function submitResult(body: Record<string, unknown>) {
+      const send = () => request<{ task?: { status: string } }>('POST', '/api/v1/thin-workers/result', body,
+        { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+      for (;;) {
+        try { return await send() } catch (error) {
+          if (controller.signal.aborted || !transient(error) && !(error instanceof ApiTransportError && error.code === 'invalid_response')) throw error
+          const receipt = await reconnect(() => request<{ committed: boolean; task?: { status: string } }>('POST', '/api/v1/thin-workers/receipt',
+            { ...fence, resultKey: body.resultKey }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) }),
+            controller.signal, Math.max(0, (lane.retries ?? 3) - reconnects), () => { reconnects++ })
+          if (receipt.committed) return receipt
+          if (reconnects >= (lane.retries ?? 3)) throw error
+          await waitForRetry(reconnectDelay(reconnects++), undefined, { signal: controller.signal })
+          await heartbeat()
+        }
+      }
+    }
     timer = setInterval(() => {
       if (inFlight || controller.signal.aborted) return
       inFlight = heartbeat().catch(() => { controller.abort(new Error('Attempt heartbeat failed; inspect preserved workspace')) }).finally(() => { inFlight = undefined })
@@ -215,7 +244,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
     const publishResult = async (packagePath: string, decision: ReturnType<typeof workerAcceptanceDecisionSchema.parse> | null): Promise<ThinOnceOutcome> => {
       const output = await publishThinArtifact({ ...credential, projectId: options.projectId, ...fence, path: packagePath, assertAuthority: heartbeat, signal: controller.signal })
       try {
-        const receipt = await request<{ task?: { status: string } }>('POST', '/api/v1/thin-workers/result', { ...fence, resultKey: randomUUID(), outcome: decision?.decision === 'changes_requested' ? 'attention' : 'done', summary: decision?.summary ?? (workspacePath ? 'Task artifact submitted for review' : 'Direct answer submitted'), outputId: output.outputId, ...(decision ? { acceptanceDecision: decision.decision, checks: decision.checks, targets: decision.targets } : {}) }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+        const receipt = await submitResult({ ...fence, resultKey: randomUUID(), outcome: decision?.decision === 'changes_requested' ? 'attention' : 'done', summary: decision?.summary ?? (workspacePath ? 'Task artifact submitted for review' : 'Direct answer submitted'), outputId: output.outputId, ...(decision ? { acceptanceDecision: decision.decision, checks: decision.checks, targets: decision.targets } : {}) })
         if (decision?.decision === 'changes_requested' && receipt?.task?.status === 'todo')
           return { state: 'completed', taskId: task.id, attemptId: attempt.id, workspacePath, usage, reason: 'Review recorded and targeted repair queued' }
       } catch (error) {
@@ -256,11 +285,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
         if (!report) return finish('The executor returned no answer')
         if (report.length > 65536) return finish('Direct answer exceeds 65536 characters')
         const body = { ...fence, resultKey: randomUUID(), outcome: 'done', summary: 'Direct answer submitted', inlineResult: { text: report } }
-        const submit = () => request('POST', '/api/v1/thin-workers/result', body, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
-        try { await submit() } catch (error) {
-          if (!(error instanceof ApiTransportError) || !error.mutationMayHaveCommitted || controller.signal.aborted) throw error
-          await submit()
-        }
+        await submitResult(body)
         return { state: 'completed', taskId: task.id, attemptId: attempt.id, usage }
       }
       const workspace = saved?.workspace ?? await provisionThinWorkspace({ config: options.config, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, entries, assertAuthority: heartbeat, signal: controller.signal })
@@ -305,7 +330,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
         await writeFile(reportPath, `Accepted attempt: ${input.acceptanceAttemptId}\nVersion deliveries:\n${delivered.map(item => `- ${item.repositoryId}: ${item.commit} (delivery ${item.deliveryId})`).join('\n')}\n`, { mode: 0o600, flag: 'wx' })
         const packagePath = await packageThinArtifacts(workspace, [], heartbeat, reportPath)
         const output = await publishThinArtifact({ ...credential, projectId: options.projectId, ...fence, path: packagePath, assertAuthority: heartbeat, signal: controller.signal })
-        await request('POST', '/api/v1/thin-workers/result', { ...fence, resultKey: randomUUID(), outcome: 'done', summary: 'Accepted requirement integrated into its configured version branches', outputId: output.outputId }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) })
+        await submitResult({ ...fence, resultKey: randomUUID(), outcome: 'done', summary: 'Accepted requirement integrated into its configured version branches', outputId: output.outputId })
         return await complete({ state: 'completed', taskId: task.id, attemptId: attempt.id, workspacePath, usage })
       }
       const collect = task.tags?.includes('worker:collect') === true

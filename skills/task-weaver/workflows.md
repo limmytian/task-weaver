@@ -569,3 +569,12 @@ For a requirement with linked repositories, configure distinct working and versi
 Add `--once` to handle at most one task, or `--requirement "$REQ_ID"` to restrict the queue. The worker pulls eligible tasks, renews the task attempt, and uses notifications as wakeups with polling fallback. It prepares a task-local commit, integrates the latest requirement branch, resolves conflicts through the executor, and submits a normal fast-forward push under a server-side delivery slot. Non-code work can deliver an artifact without Git signoff settings.
 
 For an interrupted or uncertain delivery, a project manager with repository access can inspect `tw worker attempts --project "$PROJECT_ID"` and `tw worker git-deliveries --project "$PROJECT_ID"`. Use `tw worker git-reconcile "$DELIVERY_ID" --reason "..."` only to verify that the trusted forge contains the submitted commit. `tw worker git-abandon-prepared "$DELIVERY_ID" --reason "..."` releases only an unstarted preparation whose attempt has ended or expired. Neither command asserts that an external process stopped. An uncertain push retains its branch slot until its outcome is verified. Review the attempt and workspace before `tw worker resolve` permits a retry.
+
+### Unattended work
+
+Use `tw worker day preview --project "$PROJECT" --tasks "$A,$B"` or MCP
+`tw_day_preview` for a read-only readiness check. Include all intended review and
+repair nodes. A human project manager confirms the exact preview in Plans or with
+`tw worker day confirm`. Use `tw worker day report --project "$PROJECT" --plan "$PLAN"`
+or MCP `tw_day_report` for evidence and decisions. Never infer approval from task
+progress. See [day plans](../../docs/day-plans.md) for pause, recovery and rollback.

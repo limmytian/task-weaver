@@ -41,7 +41,7 @@ export function startThinWake(options: { apiUrl: string; apiKey: string; project
       } catch { /* The next queue poll remains authoritative while disconnected. */ }
       if (controller.signal.aborted) break
       if (received) backoff = options.reconnectMinMs ?? 1000
-      await delay(backoff, undefined, { signal: controller.signal }).catch(() => undefined)
+      await delay(Math.floor(backoff * (0.5 + Math.random() / 2)), undefined, { signal: controller.signal }).catch(() => undefined)
       backoff = Math.min(maximum, Math.max(1, backoff * 2))
     }
   }

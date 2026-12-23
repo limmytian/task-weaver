@@ -60,6 +60,9 @@ test("MCP transports use live scoped authority and preserve collaboration guards
   const task = await success("tw_tasks_create", { projectId: f.project.id, requirementId: requirement.id, title: "MCP task" });
   assert.equal((await success("tw_requirements_get", { id: requirement.id })).tasks, undefined);
   const minimal = await success("tw_tasks_get", { id: task.id });
+  assert.equal((await success("tw_day_preview", { projectId: f.project.id, taskIds: [task.id] })).rows[0].reason, "No matching online worker");
+  assert.equal((await success("tw_day_report", { projectId: f.project.id })).plan, null);
+  assert.equal((await call("tw_day_report", { projectId: f.project.id }, outsiderKey.rawKey)).ok, false);
   assert.equal(minimal.comments, undefined);
   assert.equal(minimal.expectedAt, null);
   assert.equal(minimal.preview.mode, "direct");

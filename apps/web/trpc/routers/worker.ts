@@ -1,9 +1,17 @@
 import { router, ordinaryResourceProcedure } from "../init";
-import { createThinWorkerService } from "@task-weaver/core";
+import { dayService, dayReportSchema, dayScopeSchema, dayConfirmSchema, dayControlSchema, createThinWorkerService } from "@task-weaver/core";
 import { z } from "zod";
 import { quotaActionSchema, workerResolveSchema, workerGitReconcileSchema } from "@task-weaver/contracts";
 
 export const workerRouter = router({
+  dayPreview: ordinaryResourceProcedure.input(dayScopeSchema)
+    .query(({ ctx, input }) => dayService(ctx.identity).preview(ctx.db, input)),
+  dayConfirm: ordinaryResourceProcedure.input(dayConfirmSchema)
+    .mutation(({ ctx, input }) => dayService(ctx.identity).confirm(ctx.db, input)),
+  dayReport: ordinaryResourceProcedure.input(dayReportSchema)
+    .query(({ ctx, input }) => dayService(ctx.identity).report(ctx.db, input)),
+  dayControl: ordinaryResourceProcedure.input(dayControlSchema)
+    .mutation(({ ctx, input }) => dayService(ctx.identity).control(ctx.db, input)),
   quotaOverview: ordinaryResourceProcedure.input(z.object({ projectId: z.string().uuid() }))
     .query(({ ctx, input }) => createThinWorkerService(ctx.identity).quotaOverview(ctx.db, input.projectId)),
   quotaAction: ordinaryResourceProcedure.input(quotaActionSchema)

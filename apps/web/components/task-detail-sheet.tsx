@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Sheet,
-  SheetContent,
+  SheetContent, SheetDescription,
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
@@ -176,7 +176,7 @@ export function TaskDetailSheet({
       <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent className="w-full overflow-y-auto p-0 sm:max-w-xl">
           <SheetHeader className="sr-only">
-            <SheetTitle>Task Details</SheetTitle>
+            <SheetTitle>Task Details</SheetTitle><SheetDescription className="sr-only">Task loading status and recovery options.</SheetDescription>
           </SheetHeader>
           <div className="flex min-h-48 items-center justify-center pt-12">
             {taskQuery.isError || !online ? (
@@ -200,6 +200,7 @@ export function TaskDetailSheet({
           <SheetTitle className="pr-10 text-left text-lg leading-snug sm:pr-8 sm:text-xl">
             {task.title}
           </SheetTitle>
+          <SheetDescription className="sr-only">Review the task, its inputs, results and available actions.</SheetDescription>
           {effectiveProjectId && task.status === "in_progress" && <WorkerQuota projectId={effectiveProjectId} taskId={task.id} />}
           {task.requirement && (
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1">

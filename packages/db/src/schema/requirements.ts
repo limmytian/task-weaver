@@ -1,3 +1,4 @@
+import { dayPlans } from "./thin-workers";
 import type { Execution } from "@task-weaver/contracts";
 import { boolean, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import {
@@ -19,6 +20,7 @@ export const requirements = pgTable(
     title: text("title").notNull(),
     description: text("description"),
     execution: jsonb("execution").$type<Execution>(),
+    dayPlanId: uuid("day_plan_id").references(() => dayPlans.id),
     executionDefaults: jsonb("execution_defaults").$type<Execution>(),
     status: requirementStatusEnum("status").default("draft").notNull(),
     priority: requirementPriorityEnum("priority").default("medium").notNull(),

@@ -1,14 +1,43 @@
+import { dayScopeSchema, dayConfirmSchema, dayControlSchema, dayReportSchema } from '@task-weaver/contracts'
+import { access, constants } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { runCommand } from '../async-command.js'
+import { transient, reconnectDelay } from '../worker-reconnect.js'
+
 import { Command } from 'commander'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { loadConfig } from '../config.js'
 import { runThinOnce, type ThinWorkerPhase } from '../thin-worker.js'
 import { printJson } from '../output.js'
-import { get, post, request } from '../client.js'
+import { ApiError, get, post, request } from '../client.js'
 import { startThinWake } from '../thin-worker-wake.js'
 
 export function registerThinWorker(program: Command) {
   const worker = program.command('worker').description('run a task worker')
+  const day = worker.command('day').description('preview, confirm or inspect scoped unattended work')
+  for (const action of ['preview', 'confirm']) {
+    const cmd = day.command(action).option('--json', 'print JSON').requiredOption('--project <id>').requiredOption('--tasks <ids>', 'comma-separated task UUIDs')
+      .option('--retries <count>', 'transient connection retries', Number, 3).option('--repairs <count>', 'automatic review repairs', Number, 2)
+    if (action === 'confirm') cmd.requiredOption('--fingerprint <hash>', 'digest of the reviewed preview')
+    cmd.action(async options => {
+      const scope = { projectId: options.project, taskIds: options.tasks.split(','), retries: options.retries, repairs: options.repairs }
+      const input = action === 'confirm' ? dayConfirmSchema.parse({ ...scope, fingerprint: options.fingerprint }) : dayScopeSchema.parse(scope)
+      printJson(await post('/api/v1/thin-workers/day/' + action, input))
+    })
+  }
+  day.command('report').option('--json', 'print JSON').requiredOption('--project <id>').option('--plan <id>').option('--since <date>').option('--until <date>').action(async options => {
+    printJson(await post('/api/v1/thin-workers/day/report', dayReportSchema.parse({
+      projectId: options.project, planId: options.plan, since: options.since, until: options.until,
+    })))
+  })
+  for (const action of ['pause', 'resume']) {
+    day.command(action).option('--json', 'print JSON').requiredOption('--project <id>').requiredOption('--plan <id>').requiredOption('--revision <number>').action(async options => {
+      printJson(await post('/api/v1/thin-workers/day/control', dayControlSchema.parse({
+        projectId: options.project, planId: options.plan, revision: Number(options.revision), paused: action === 'pause',
+      })))
+    })
+  }
   worker.command('attempts').description('inspect recent task attempts and lease state')
     .requiredOption('--project <id>', 'project scope').action(async options => {
       printJson(await get(`/api/v1/thin-workers/attempts?${new URLSearchParams({ projectId: options.project })}`))
@@ -58,11 +87,14 @@ export function registerThinWorker(program: Command) {
       process.once('SIGINT', stop); process.once('SIGTERM', stop)
       const config = loadConfig()
       if (!config.apiKey || !config.nodeId) throw new Error('Thin worker requires an API key and node identity')
-      const workerId = randomUUID(), presence = { projectId: options.project, workerId, nodeId: config.nodeId }
+      const capabilities = { resident: !options.once, requirementId: options.requirement, signoff: !!options.gitName && !!options.gitEmail,
+        files: await access(homedir(), constants.W_OK).then(() => true, () => false),
+        git: await runCommand('git', ['--version'], { timeoutMs: 3000 }).then(result => result.ok, () => false) }
+      const workerId = randomUUID(), presence = { projectId: options.project, workerId, nodeId: config.nodeId, capabilities }
       const credential = { apiUrl: config.apiUrl, apiKey: config.apiKey }
       let activity: { activity: 'checking' | 'idle' | 'cooldown' | 'attention' | ThinWorkerPhase; reason?: string; retryAt?: string | null } = { activity: 'checking' }
       const reportPresence = () => request('POST', '/api/v1/thin-workers/presence', { ...presence, ...activity }, { credential, signal: AbortSignal.timeout(10000) })
-      await reportPresence()
+      let offline = 0
       let reporting: Promise<unknown> | undefined
       const presenceTimer = setInterval(() => {
         if (!reporting) reporting = reportPresence().catch(() => { console.warn('Worker presence heartbeat failed; current attempt lease is managed separately') }).finally(() => { reporting = undefined })
@@ -71,8 +103,20 @@ export function registerThinWorker(program: Command) {
       try {
         do {
           activity = { activity: 'checking' }
-          const outcome = await runThinOnce({ config, resource: options.resource, refreshQuota: options.refreshQuota, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
-          options.refreshQuota = false
+          let outcome
+          try {
+            await reportPresence()
+            outcome = await runThinOnce({ config, resource: options.resource, refreshQuota: options.refreshQuota, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
+            offline = 0
+          } catch (error) {
+            if (controller.signal.aborted) break
+            const occupied = error instanceof ApiError && error.status === 409 && error.message.includes('unresolved attempt')
+            if (options.once || (!transient(error) && !occupied)) throw error
+            // A lost acquire may have created a lease. The server fences this worker until expiry.
+            console.warn('Worker disconnected or lease outstanding. Checking the server again after backoff.')
+            await delay(reconnectDelay(offline++), undefined, { signal: controller.signal }).catch(() => undefined)
+            continue
+          } finally { options.refreshQuota = false }
           printJson(outcome)
           activity = outcome.state === 'cooldown' || outcome.state === 'attention' ? { activity: outcome.state, reason: outcome.reason, retryAt: outcome.retryAt } : { activity: 'idle' }
           await reporting
@@ -83,7 +127,7 @@ export function registerThinWorker(program: Command) {
             // Check for manual requests without contacting the provider before reset.
             const wait = outcome.retryAt ? Math.max(0, Date.parse(outcome.retryAt) - Date.now()) : poll * 1000
             await delay(Math.min(10000, wait), undefined, { signal: controller.signal }).catch(() => undefined)
-          } else await wake!.wait(poll * 1000, controller.signal)
+          } else if (outcome.state === 'empty') await wake!.wait(poll * 1000, controller.signal)
         } while (!controller.signal.aborted)
       } finally {
         clearInterval(presenceTimer)

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, sql, type SQL } from "drizzle-orm";
-import { activityLog, projects, requirements, tasks, taskComments, taskReviews,
+import { dayPlans, activityLog, projects, requirements, tasks, taskComments, taskReviews,
   taskStatusLog, type Database, type ReviewInput } from "@task-weaver/db";
 import { AuthorizationError, ConflictError, NotFoundError, ValidationError, reviewDecisionSchema,
   type VerifiedRequestContext } from "@task-weaver/contracts";
@@ -113,8 +113,11 @@ export async function recordReview(db: Database, task: Task, authority: Authorit
     throw new ValidationError("Report every check and select only configured rework targets for failed checks");
   const rejected = view.history.filter(r => r.decision === "changes_requested");
   const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+  const parent = await db.query.requirements.findFirst({ where: eq(requirements.id, task.requirementId) });
+  const plan = parent?.dayPlanId ? await db.query.dayPlans.findFirst({ where: eq(dayPlans.id, parent.dayPlanId) }) : null;
+  const limit = Math.min(plan?.repairs ?? config.maxRounds, config.maxRounds);
   const escalated = !accept && (!input.targets.length || (actor.type === "agent" &&
-    (rejected.length >= config.maxRounds || rejected.some(r => normalize(r.feedback) === normalize(input.feedback)))));
+    (rejected.length >= limit || (plan && input.targets.some(id => !plan.taskIds.includes(id))) || rejected.some(r => normalize(r.feedback) === normalize(input.feedback)))));
   const round = (view.history[0]?.round ?? 0) + 1;
   const [decision] = await db.insert(taskReviews).values({
     taskId: task.id, round, actorId: actor.id, actorType: actor.type, config, inputs: view.inputs,

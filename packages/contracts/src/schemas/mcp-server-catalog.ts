@@ -1,3 +1,4 @@
+import { dayScopeSchema, dayReportSchema } from "./thin-worker";
 import { eventCursorSchema } from "./durable-events";
 import { repositoryReadinessInputSchema } from "./repositories";
 import { mcpRegistrySearchSchema, mcpRegistryToolSchema, mcpRegistryCallSchema, mcpRegistryReadinessSchema } from "./mcp-bridge";
@@ -53,6 +54,8 @@ export const mcpServerCatalog = [
   tool("tw_tasks_list", "List project tasks or the credential owner's personal tasks.", taskList),
   tool("tw_tasks_get", "Read task fields, effective execution preview and recent submissions.", byId),
   tool("tw_tasks_create", "Create a project task under a requirement or a personal task.", taskCreate),
+  tool("tw_day_preview", "Check selected tasks against resident workers and cached quota without approving work.", dayScopeSchema),
+  tool("tw_day_report", "Read day plan history, deliveries, evidence and decisions in a project.", dayReportSchema),
   tool("tw_tasks_review", "Inspect review criteria, versioned evidence, fingerprint and decision history.", byId),
   tool("tw_tasks_decide_review", "Record the assigned human reviewer’s explicit decision on inspected inputs.", z.object({ id, decision: reviewDecisionSchema }).strict()),
   tool("tw_tasks_update", "Update execution overrides or task fields. Humans can send submit and expectedVersion together to submit and complete.", z.object({ id, patch: updateTaskSchema.omit({ requestedProvider: true, requestedModel: true, branchName: true }).strict() }).strict()),

@@ -33,7 +33,12 @@ test('once worker runs a bounded deterministic executor and parks empty results'
   await f.identity.setMembership(f.owner.headers, f.project.id, agent.id, { role: 'maintainer', explicitPermissions: [] });
   const issue = (id: string, manage: boolean) => f.identity.issueKey(f.owner.headers, id, { name: 'Runner fixture', expiresAt: null, grants: [{ scope: 'project', projectId: f.project.id, permissions: ['resource.read', 'resource.write', 'execution.run', ...(manage ? ['project.manage' as const] : [])] }, { scope: 'global', permissions: ['resource.read'] }] });
   const owner = await issue(f.owner.context.actor.id, true), key = await issue(agent.id, true);
-  const server = serve({ fetch: f.app.fetch, hostname: '127.0.0.1', port: 0 }); t.after(() => server.close()); if (!server.listening) await once(server, 'listening');
+  let failPresence = false, failAcquire = false;
+  const server = serve({ fetch: async request => {
+    if (failPresence && request.url.endsWith('/presence')) { failPresence = false; return new Response('Starting', { status: 503 }); }
+    if (failAcquire && request.url.endsWith('/acquire')) { failAcquire = false; return new Response('Offline', { status: 502 }); }
+    return f.app.fetch(request);
+  }, hostname: '127.0.0.1', port: 0 }); t.after(() => server.close()); if (!server.listening) await once(server, 'listening');
   const address = server.address(); assert.ok(address && typeof address !== 'string'); const apiUrl = `http://127.0.0.1:${address.port}`;
   const [req] = await db.insert(requirements).values({ projectId: f.project.id, title: 'Runner fixture', status: 'approved', createdBy: f.owner.context.actor.id }).returning();
   const children = await db.insert(tasks).values(['A', 'B'].map(title => ({ projectId: f.project.id, requirementId: req!.id, title, createdBy: f.owner.context.actor.id }))).returning();
@@ -90,6 +95,7 @@ test('once worker runs a bounded deterministic executor and parks empty results'
   const presenceRows = await presenceResponse.json() as Array<{ nodeId: string; status: string }>;
   assert.equal(presenceRows.find(row => row.nodeId === 'cli-fixture')?.status, 'offline');
   const residentEnv = { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, TW_CONFIG_DIR: join(root, 'resident-process'), TW_API_URL: apiUrl, TW_API_KEY: key.rawKey, TW_NODE_ID: 'resident-fixture', TW_CODEX_HOME: join(root, 'resident-codex-home') };
+  failPresence = true; failAcquire = true;
   const resident = spawn(process.execPath, ['--import', cliRequire.resolve('tsx'), 'src/index.ts', 'worker', 'start', '--project', f.project.id, '--model', 'fixture', '--think', 'low', '--poll-seconds', '30'], { cwd: resolve('apps/cli'), env: residentEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   t.after(() => { try { if (resident.pid) process.kill(-resident.pid, 'SIGKILL'); } catch {} });
   let residentOutput = '', residentError = '';
@@ -101,6 +107,7 @@ test('once worker runs a bounded deterministic executor and parks empty results'
     throw new Error(`${label}; stdout=${residentOutput.slice(0, 1000)} stderr=${residentError.slice(0, 1000)}`);
   };
   await until(() => /"state":\s*"empty"/.test(residentOutput), 'Resident worker did not perform its initial queue query');
+  assert.equal(residentError.match(/after backoff/g)?.length, 2);
   const create = await fetch(`${apiUrl}/api/v1/projects/${f.project.id}/tasks`, { method: 'POST', headers: { authorization: `Bearer ${owner.rawKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ requirementId: req!.id, title: 'SSE wake task' }) });
   assert.equal(create.status, 201, await create.clone().text());
   const wakeTask = await create.json() as { id: string };
@@ -213,6 +220,80 @@ test('once worker runs a bounded deterministic executor and parks empty results'
       assert.equal(result.state, 'completed', JSON.stringify(result));
       assert.equal(result.workspacePath, undefined);
     }
+    // Run the entire selected path against a local bare remote. Keep the human gate pending.
+    for (const branch of ['trial', 'test-release']) git(bare, 'update-ref', 'refs/heads/' + branch, git(seed, 'rev-parse', 'HEAD'));
+    const day = (action: string, body: object) => api('thin-workers/day/' + action, 'POST', { projectId: f.project.id, ...body });
+    await api(projectPath, 'PATCH', { execution: { ...defaults, branch: 'trial' } });
+    const build = await api(projectPath + '/requirements', 'POST', { title: 'Day delivery' });
+    const parallel = await api(projectPath + '/requirements', 'POST', { title: 'Day decisions' });
+    for (const item of [build, parallel]) assert.equal(item.executionDefaults.branch, 'trial');
+    await db.insert(requirementRepositories).values({ requirementId: build.id, repositoryId: gitRepo!.id, workingBranch: 'trial', baseBranch: 'test-release' });
+    const add = (requirementId: string, title: string, fields = {}) => api(projectPath + '/tasks', 'POST', { requirementId, title, ...fields });
+    const patch = await add(build.id, 'Implement trial', { priority: 'urgent' });
+    const note = await add(build.id, 'Summary', { description: 'Write back a direct answer without Git' });
+    const gate = await add(build.id, 'Verify the change');
+    const integrate = await add(build.id, 'Integrate trial', { tags: ['worker:integration'] });
+    const side = await add(parallel.id, 'Independent report', { description: 'Write back a direct answer without Git' });
+    const human = await add(parallel.id, 'Owner review');
+    await db.insert(taskDependencies).values([[gate, patch], [gate, note], [integrate, gate], [human, side]].map(([task, input]) =>
+      ({ taskId: task.id, dependsOnTaskId: input.id, type: 'blocks' as const })));
+    for (const [task, source, kind, reviewerId] of [[gate, patch, 'agent', agent.id], [human, side, 'human', f.owner.context.actor.id]]) {
+      await api('tasks/' + task.id, 'PATCH', { expectedVersion: 1, review: { kind, reviewerId, criteria: ['Include tests'], reworkTaskIds: [source.id], maxRounds: 3 } });
+    }
+    const selection = { taskIds: [patch, note, gate, integrate, side, human].map(t => t.id), repairs: 1 };
+    const view = await day('preview', selection);
+    assert.equal(view.rows.find((r: any) => r.id === note.id).execution.mode, 'direct');
+    assert.equal(view.rows.find((r: any) => r.id === patch.id).execution.branch, 'trial');
+    const confirmed = await day('confirm', { ...selection, fingerprint: view.fingerprint });
+    let probes = 0, reviews = 0, changes = 0;
+    const sessionId = crypto.randomUUID();
+    const trial: ThinExecutor = {
+      async preflight() { probes++; return { blocked: false, reason: 'Ready', retryAt: null, usage: 'known' }; },
+      async execute(input) {
+        if (input.directOutput) {
+          await writeFile(input.directOutput, 'Inline test plan');
+        } else if (input.prompt.includes('Review configuration')) {
+          const pass = ++reviews === 2;
+          assert.match(input.prompt + await (await import('node:fs/promises')).readFile(join(input.cwd, 'inputs/manifest.json'), 'utf8'), /Inline test plan/);
+          await writeFile(join(input.cwd, 'decision.json'), JSON.stringify({ checks: [pass], targets: pass ? [] : [patch.id],
+            decision: pass ? 'accept' : 'changes_requested', summary: pass ? 'Tests verified' : 'Provide tests' }));
+          await writeFile(join(input.cwd, 'result.md'), 'Inspected branch and test plan');
+        } else {
+          if (!changes && !input.sessionId) return { ok: false, quotaBlocked: true, reason: 'Quota exhausted', sessionId, retryAt: new Date(Date.now() + 1600).toISOString() };
+          if (!changes) assert.equal(input.sessionId, sessionId);
+          else assert.match(input.prompt, /Provide tests/);
+          const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(join(input.cwd, 'repository-manifest.json'), 'utf8'));
+          await writeFile(join(input.cwd, manifest.repositories[0].relativePath, ++changes === 1 ? 'trial.txt' : 'tests.txt'), 'verified');
+          await writeFile(join(input.cwd, 'result.md'), 'Verified trial branch');
+        }
+        return { ok: true, reason: 'Trial', quotaBlocked: false };
+      },
+    };
+    const drive = (requirementId: string) => runThinOnce({ ...opts, requirementId, config: { ...config, nodeId: 'trial-' + requirementId },
+      gitIdentity: { name: 'Fixture', email: 'fixture@example.test' }, quotaSource: requirementId, executor: trial });
+    const wait = await drive(build.id);
+    assert.equal(wait.state, 'cooldown', JSON.stringify(wait));
+    assert.equal((await drive(parallel.id)).taskId, side.id);
+    assert.equal((await drive(parallel.id)).state, 'empty');
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(wait.retryAt!) - Date.now()) + 100));
+    for (const task of [patch, note, gate, patch, gate, integrate]) {
+      const result = await drive(build.id);
+      assert.equal(result.taskId, task.id, JSON.stringify(result));
+      assert.equal(result.state, 'completed', JSON.stringify(result));
+      if (task === note) assert.equal(result.workspacePath, undefined);
+    }
+    assert.deepEqual([probes, changes, reviews], [3, 2, 2]);
+    const evening = await day('report', { planId: confirmed.id });
+    const row = (id: string) => evening.rows.find((r: any) => r.id === id);
+    assert.equal(row(gate.id).state, 'Review recorded');
+    assert.equal(row(gate.id).feedback.length, 2);
+    assert.equal(row(note.id).output.result.text, 'Inline test plan');
+    assert.ok(row(patch.id).quota[0].resumedAt);
+    assert.equal(row(patch.id).commits.length, 2);
+    assert.equal(row(integrate.id).commits.length, 1);
+    assert.deepEqual(evening.rows.filter((r: any) => r.requiresAction).map((r: any) => r.id), [human.id]);
+    assert.equal(git(bare, 'rev-list', '--count', 'main..trial'), '2');
+    assert.equal(git(bare, 'show', 'test-release:tests.txt'), 'verified');
     await api(projectPath, 'PATCH', { execution: {} });
     const gitRuns = await Promise.all(['git-fixture-a', 'git-fixture-b'].map(nodeId => runThinOnce({ ...opts, requirementId: gitReq!.id, gitIdentity: { name: 'Fixture', email: 'fixture@example.test' }, executor: gitExecutor, config: { ...config, nodeId } })));
     assert.deepEqual(new Set(gitRuns.map(run => run.taskId)), new Set([gitTask!.id, gitTaskB!.id]));

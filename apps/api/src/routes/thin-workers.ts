@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { quotaCheckSchema, quotaSuspendSchema, ConflictError, ValidationError, authenticationFailure, createAuthorizedEventStream, createThinWorkerService, workerUsageSchema, workerAcquireSchema, workerFenceSchema, workerAcceptanceSnapshotSchema, workerIntegrationPrepareSchema, workerGitPrepareSchema, workerGitTransitionSchema, workerGitConfirmSchema, workerGitAbandonPreparedSchema, workerGitReconcileSchema, workerHeartbeatSchema, workerOutputSchema, workerPlanSchema, workerPresenceSchema, workerReleaseSchema, workerResolveSchema, workerResultSchema } from '@task-weaver/core';
+import { workerReceiptSchema, dayService, dayReportSchema, dayScopeSchema, dayConfirmSchema, dayControlSchema, quotaCheckSchema, quotaSuspendSchema, ConflictError, ValidationError, authenticationFailure, createAuthorizedEventStream, createThinWorkerService, workerUsageSchema, workerAcquireSchema, workerFenceSchema, workerAcceptanceSnapshotSchema, workerIntegrationPrepareSchema, workerGitPrepareSchema, workerGitTransitionSchema, workerGitConfirmSchema, workerGitAbandonPreparedSchema, workerGitReconcileSchema, workerHeartbeatSchema, workerOutputSchema, workerPlanSchema, workerPresenceSchema, workerReleaseSchema, workerResolveSchema, workerResultSchema } from '@task-weaver/core';
 import { z } from 'zod';
 import type { Env } from '../middleware/actor.js';
 
@@ -9,6 +9,26 @@ routes.onError((error, c) => {
   if (error instanceof ValidationError) return c.json({ error: error.message, code: 'validation_failed' }, 400);
   const failure = authenticationFailure(error);
   return c.json({ error: failure.error, code: failure.code }, failure.status);
+});
+routes.post('/day/preview', async c => {
+  const input = dayScopeSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid plan request' }, 400);
+  return c.json(await dayService(c.get('identity')).preview(c.get('db'), input.data));
+});
+routes.post('/day/confirm', async c => {
+  const input = dayConfirmSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid plan request' }, 400);
+  return c.json(await dayService(c.get('identity')).confirm(c.get('db'), input.data));
+});
+routes.post('/day/report', async c => {
+  const input = dayReportSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid plan request' }, 400);
+  return c.json(await dayService(c.get('identity')).report(c.get('db'), input.data));
+});
+routes.post('/day/control', async c => {
+  const input = dayControlSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid plan request' }, 400);
+  return c.json(await dayService(c.get('identity')).control(c.get('db'), input.data));
 });
 routes.get('/events', async c => {
   const project = z.string().uuid().safeParse(c.req.query('projectId'));
@@ -44,6 +64,11 @@ routes.post('/quota/suspend', async c => {
   const input = quotaSuspendSchema.safeParse(await c.req.json().catch(() => null));
   if (!input.success) return c.json({ error: 'Invalid quota suspend' }, 400);
   return c.json(await createThinWorkerService(c.get('identity')).suspendQuota(c.get('db'), input.data));
+});
+routes.post('/receipt', async c => {
+  const input = workerReceiptSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid receipt request' }, 400);
+  return c.json(await createThinWorkerService(c.get('identity')).receipt(c.get('db'), input.data));
 });
 routes.post('/acquire', async c => {
   const input = workerAcquireSchema.safeParse(await c.req.json().catch(() => null));

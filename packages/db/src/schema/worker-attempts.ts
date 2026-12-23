@@ -1,3 +1,4 @@
+import { dayPlans } from "./thin-workers";
 import { sql } from 'drizzle-orm';
 import { index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects';
@@ -14,6 +15,8 @@ export const workerAttempts = pgTable('worker_attempts', {
   workerId: uuid('worker_id').notNull(),
   nodeId: text('node_id').notNull(),
   tokenHash: text('token_hash').notNull(),
+  dayPlanId: uuid('day_plan_id').references(() => dayPlans.id),
+  reconnects: integer('reconnects').notNull().default(0),
   planRevision: integer('plan_revision').notNull(),
   status: text('status', { enum: ['running', 'completed', 'attention', 'resolved'] }).notNull().default('running'),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),

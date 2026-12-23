@@ -402,7 +402,7 @@ Project, requirement and task create/update and plan entries accept optional `ex
 
 A human may PATCH a task with `{"expectedVersion":1,"submit":{"text":"Checked","url":"https://example.test/review/1"}}`. Use `submit: {}` for no additional material, or pair `documentId` and `fileVersionId` for a current project attachment. Submit separately from field changes. Assigned human integration requires evidence and completed review inputs. Progress edits remain independent.
 
-Worker result requests can send `inlineResult` with bounded text, optional HTTP(S) URL and structured JSON data for direct tasks. Repeat the same result key and content after a lost response. A conflicting replay is rejected. Use blocking dependencies on `worker:collect`, `worker:acceptance` and optional `worker:integration` tasks to bind versions and decisions.
+Worker result requests can send `inlineResult` with bounded text, optional HTTP(S) URL and structured JSON data for direct tasks. After a lost response, POST the original fence and resultKey to `/api/v1/thin-workers/receipt`. Only resubmit the identical result when the receipt is uncommitted and the lease remains valid. A conflicting replay is rejected. Use blocking dependencies on `worker:collect`, `worker:acceptance` and optional `worker:integration` tasks to bind versions and decisions.
 
 ### Change Task Status
 
@@ -532,6 +532,19 @@ PATCH /api/v1/tasks/batch
 ---
 
 ### Task execution coordination
+
+Day plan requests use JSON POST under `/api/v1/thin-workers/day/` and require
+a project-scoped read grant. Delegated credentials cannot inspect the full queue.
+
+| Path | Body and behavior |
+| --- | --- |
+| `preview` | `projectId`, distinct `taskIds` (1–200), optional `retries` (0–5) and `repairs` (0–10). Returns readiness, bound resources and fingerprint. |
+| `confirm` | Same selection plus `fingerprint`. Rechecks readiness and approves the selected scope. |
+| `control` | `projectId`, `planId`, current `revision` and boolean `paused`. Pausing fences running leases. |
+| `report` | `projectId`, optional `planId`, `since` (inclusive) and `until` (exclusive) ISO timestamps. Returns history, choices and results. |
+
+Confirmation and control also require a human with project management and write
+permission. MCP exposes the read paths as `tw_day_preview` and `tw_day_report`.
 
 Task workers use fenced attempts under `/api/v1/thin-workers`. An external
 Agent can acquire a specific task with `POST /api/v1/tasks/:id/claim` or

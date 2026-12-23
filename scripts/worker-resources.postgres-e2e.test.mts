@@ -1,3 +1,4 @@
+import { dayService } from '../packages/core/src/services/day-plans';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -176,8 +177,16 @@ test('shared reserves, observation-only workers and isolated gateway execution',
   const addr = gateway.address(); assert.ok(addr && typeof addr !== 'string');
   const resource = { kind: 'cockpit_api' as const, alias: 'Fixture gateway', pool: 'test', keyEnv: 'TW_COCKPIT_KEY_FIXTURE', model, endpoint: 'http://127.0.0.1:' + addr.port + '/v1' };
   const run = (nodeId: string, refreshQuota = false) => runThinOnce({ config: { apiUrl, nodeId, apiKey: key.rawKey, workerResources: { test: resource } }, resource: 'test', model, projectId, effort: 'low', timeoutMs: 20000, refreshQuota });
-  const work = await add('Gateway delivery'), review = await add('Review the result', ['worker:acceptance']);
+  const [gatewayRequirement] = await db.insert(requirements).values({ projectId, title: 'Pool', createdBy: f.owner.context.actor.id }).returning();
+  const addGateway = async (title: string, tags: string[] = []) => (await db.insert(tasks).values({ projectId, requirementId: gatewayRequirement!.id, title, tags, createdBy: f.owner.context.actor.id }).returning())[0]!;
+  const work = await addGateway('Gateway delivery'), review = await addGateway('Review the result', ['worker:acceptance']);
   await db.insert(taskDependencies).values({ taskId: review.id, dependsOnTaskId: work.id, type: 'blocks' });
+  const interruptedTask = await addGateway('Interrupted stream');
+  await db.insert(taskDependencies).values({ taskId: interruptedTask.id, dependsOnTaskId: review.id, type: 'blocks' });
+  const day = dayService(f.owner.context);
+  const selection = { projectId, taskIds: [work.id, review.id, interruptedTask.id] };
+  const view = await day.preview(db, selection);
+  const plan = await day.confirm(db, { ...selection, fingerprint: view.fingerprint });
   for (const [node, expected] of [['node-g1', work.id], ['node-g2', review.id]] as const) {
     const outcome = await run(node);
     assert.equal(outcome.taskId, expected);
@@ -190,11 +199,14 @@ test('shared reserves, observation-only workers and isolated gateway execution',
   assert.equal((await run('node-g2')).state, 'cooldown');
   assert.equal(checks, 2);
   members[1]!.available = true;
-  await add('Interrupted stream');
+
   interrupt = true;
   const interrupted = await run('node-g2', true);
   assert.equal(interrupted.state, 'cooldown', JSON.stringify(interrupted));
   assert.equal(calls, 6);
+  const evening = await day.report(db, { projectId, planId: plan.id });
+  assert.equal(evening.rows.filter(row => row.output).length, 2);
+  assert.equal(evening.rows.find(row => row.id === interruptedTask.id)?.requiresAction, true);
   const final = await owner.quotaOverview(db, projectId);
   assert.equal(final.find(s => s.alias === 'Fixture gateway')?.waiting[0]?.resumable, false);
   assert.equal(JSON.stringify(final).includes(secret), false);

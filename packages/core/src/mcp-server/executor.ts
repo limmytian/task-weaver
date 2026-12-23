@@ -1,3 +1,5 @@
+import { dayService } from "../services/day-plans";
+import { dayScopeSchema, dayReportSchema } from "@task-weaver/contracts";
 import { taskReview } from "../services/task-reviews";
 import { replayDurableEvents, getDurableEventCheckpoint, acknowledgeDurableEvents } from "../services/durable-events";
 import { readOperationalContext } from "./operational-context";
@@ -114,6 +116,8 @@ export function createAuthorizedMcpExecutor(db: Database, identity: VerifiedRequ
         return { ...await tasks.getTask(db, id), preview, submissions };
       }
       case "tw_tasks_create": return tasks.createTask(db, createTaskSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), actor);
+      case "tw_day_preview": return dayService(identity).preview(db, dayScopeSchema.parse(raw));
+      case "tw_day_report": return dayService(identity).report(db, dayReportSchema.parse(raw));
       case "tw_tasks_review": return taskReview(db, identity, id);
       case "tw_tasks_decide_review": return taskReview(db, identity, id, raw.decision);
       case "tw_tasks_update": return tasks.updateTask(db, id, updateTaskSchema.parse(raw.patch), actor);
@@ -164,7 +168,7 @@ export async function authorizedMcpToolNames(db: Database, identity: VerifiedReq
   const names: string[] = [];
   for (const tool of mcpServerCatalog) {
     if (authority.bounds && (!["execute", "review", "automation"].includes(authority.bounds.purpose) || !delegatedReads.has(tool.name))) continue;
-    const projectOnly = /^tw_(projects|requirements|requirement_dependencies|execution_slices|plan)_/.test(tool.name);
+    const projectOnly = /^tw_(projects|requirements|requirement_dependencies|execution_slices|day|plan)_/.test(tool.name);
     const permission = tool.name === "tw_projects_status" ? "project.manage" : tool.name === "tw_usage_summary" ? "audit.read" : tool.name.startsWith("tw_mcp_") ? "mcp.invoke" : tool.name === "tw_projects_discover" ? "project.discover" : (mcpServerReadTools as readonly string[]).includes(tool.name) && tool.name !== "tw_plan_validate" ? "resource.read" : "resource.write";
     for (const grant of (["tw_projects_status", "tw_projects_get", "tw_projects_list"].includes(tool.name) ? inventory : authority).grants) {
       if (grant.scope === "instance" || !grant.permissions.includes(permission)) continue;

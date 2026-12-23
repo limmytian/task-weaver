@@ -10,7 +10,8 @@ export const claimTaskByIdSchema = claimTaskSchema.extend({
   nodeId: workerAcquireSchema.shape.nodeId.optional(),
   model: workerAcquireSchema.shape.model.optional(),
 });
-export const workerPresenceSchema = z.object({ projectId: z.string().uuid(), workerId: z.string().uuid(), nodeId: z.string().regex(/^[a-zA-Z0-9._-]{1,120}$/), activity: z.enum(['unknown', 'checking', 'preflight', 'acquiring', 'preparing', 'executing', 'publishing', 'idle', 'cooldown', 'attention']).optional(), reason: z.string().trim().max(1000).optional(), retryAt: z.string().datetime({ offset: true }).nullable().optional() }).strict();
+export const workerPresenceSchema = z.object({
+  capabilities: z.object({ resident: z.boolean(), signoff: z.boolean(), git: z.boolean(), files: z.boolean(), requirementId: z.string().uuid().optional() }).strict().optional(), projectId: z.string().uuid(), workerId: z.string().uuid(), nodeId: z.string().regex(/^[a-zA-Z0-9._-]{1,120}$/), activity: z.enum(['unknown', 'checking', 'preflight', 'acquiring', 'preparing', 'executing', 'publishing', 'idle', 'cooldown', 'attention']).optional(), reason: z.string().trim().max(1000).optional(), retryAt: z.string().datetime({ offset: true }).nullable().optional() }).strict();
 export const workerFenceSchema = z.object({ attemptId: z.string().uuid(), workerId: z.string().uuid(), token: z.string().regex(/^twa_[0-9a-f]{64}$/) }).strict();
 export const workerUsageSchema = workerFenceSchema.extend({ processId: z.string().uuid(), startedAt: z.string().datetime(), endedAt: z.string().datetime().nullable(), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), summary: agentUsageSummarySchema, outcome: usageOutcomeSchema }).strict().superRefine(validateUsageTimes);
 export const workerAcceptanceSnapshotSchema = workerFenceSchema.extend({ repositoryId: z.string().uuid(), expectedHead: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/) }).strict();
@@ -20,7 +21,8 @@ export const workerGitReconcileSchema = z.object({ deliveryId: z.string().uuid()
 export const workerGitAbandonPreparedSchema = z.object({ deliveryId: z.string().uuid(), reason: z.string().trim().min(10).max(2000) }).strict();
 export const workerGitConfirmSchema = workerFenceSchema.extend({ deliveryId: z.string().uuid() }).strict();
 export const workerGitTransitionSchema = workerFenceSchema.extend({ deliveryId: z.string().uuid(), event: z.enum(['start_push', 'response_lost', 'definitely_not_started']) }).strict();
-export const workerHeartbeatSchema = workerFenceSchema.extend({ durationSeconds: z.number().int().min(30).max(900).default(120) }).strict();
+export const workerReceiptSchema = workerFenceSchema.extend({ resultKey: z.string().uuid() }).strict();
+export const workerHeartbeatSchema = workerFenceSchema.extend({ reconnects: z.number().int().min(0).max(20).optional(), durationSeconds: z.number().int().min(30).max(900).default(120) }).strict();
 export const workerOutputSchema = workerFenceSchema.extend({ documentId: z.string().uuid(), summary: z.string().trim().min(1).max(1000) }).strict();
 export const workerPlanSchema = workerFenceSchema.extend({ operationKey: z.string().uuid(), expectedRevision: z.number().int().nonnegative(), plan: stagedPlanSchema }).strict();
 const reviewFields = {
@@ -74,3 +76,15 @@ export const quotaActionSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('refresh'), quotaId: z.string().uuid() }).strict(),
   z.object({ action: z.enum(['pause', 'resume', 'takeover', 'cancel']), attemptId: z.string().uuid() }).strict(),
 ]);
+
+export const dayScopeSchema = z.object({
+  projectId: z.string().uuid(),
+  taskIds: z.array(z.string().uuid()).min(1).max(200).refine(ids => ids.length === new Set(ids).size, "Select each task once"),
+  retries: z.number().int().min(0).max(5).default(3),
+  repairs: z.number().int().min(0).max(10).default(2),
+}).strict();
+export const dayConfirmSchema = dayScopeSchema.extend({ fingerprint: z.string().regex(/^[a-f0-9]{64}$/) });
+export const dayReportSchema = z.object({ projectId: z.string().uuid(), planId: z.string().uuid().optional(),
+  since: z.coerce.date().optional(), until: z.coerce.date().optional() }).strict();
+export const dayControlSchema = z.object({ projectId: z.string().uuid(), planId: z.string().uuid(),
+  revision: z.number().int().positive(), paused: z.boolean() }).strict();

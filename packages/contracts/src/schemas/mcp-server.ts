@@ -49,7 +49,7 @@ export const mcpServerReadTools = [
   "tw_events_list", "tw_events_cursor",
   "tw_projects_discover", "tw_projects_list", "tw_projects_get",
   "tw_requirements_list", "tw_requirements_get", "tw_requirement_dependencies_list",
-  "tw_tasks_review", "tw_tasks_list", "tw_tasks_get", "tw_task_comments_list", "tw_task_dependencies_list",
+  "tw_day_preview", "tw_day_report", "tw_tasks_review", "tw_tasks_list", "tw_tasks_get", "tw_task_comments_list", "tw_task_dependencies_list",
   "tw_documents_list", "tw_documents_get", "tw_search",
   "tw_context_bootstrap", "tw_context_search", "tw_context_get",
   "tw_skill_packages_list", "tw_skill_packages_get", "tw_skill_package_files", "tw_skill_package_read",

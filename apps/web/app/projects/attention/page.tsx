@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { DayPlans } from "@/components/day-plans";
 import Link from "next/link";
 import { ArrowRight, RefreshCw } from "lucide-react";
 import { attentionCategorySchema, type AttentionCategory } from "@task-weaver/contracts";
@@ -47,6 +48,7 @@ export default function AttentionPage() {
       </div>
       {projects.isError && <p role="alert" className="mt-3 text-sm">Project filter options are unavailable. <button className="underline underline-offset-4" onClick={() => { void projects.refetch(); }}>Retry project list</button></p>}
     </section>
+    {projectId && <DayPlans key={projectId} projectId={projectId} attention />}
     {(!category || category === "recovery") && <section aria-labelledby="cursor-incidents" className="space-y-3">
       <h2 id="cursor-incidents" className="text-lg font-semibold">Event history gaps</h2>
       <p className="text-sm text-muted-foreground">Open cursor expiration incidents for projects you manage, including agent consumers.</p>

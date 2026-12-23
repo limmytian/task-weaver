@@ -4,6 +4,7 @@ import { deferView } from "@/components/deferred-view";
 
 import { use, useMemo, useState } from "react";
 import Link from "next/link";
+import { DayPlans } from "@/components/day-plans";
 import { PlanDrafts } from "@/components/plan-drafts";
 import { ProjectMembers } from "@/components/project-members";
 import { useRouter } from "next/navigation";
@@ -229,7 +230,7 @@ export default function ProjectDetailPage({
             <TabsTrigger value="settings"><Settings aria-hidden="true" className="mr-1 h-3.5 w-3.5" />Settings</TabsTrigger>
           </TabsList>
 
-          <TabsContent value="plans" className="mt-4"><PlanDrafts projectId={id} /></TabsContent>
+          <TabsContent value="plans" className="mt-4"><DayPlans projectId={id} /><PlanDrafts projectId={id} /></TabsContent>
           <TabsContent value="workers" className="mt-4"><ThinWorkerStatus projectId={id} /></TabsContent>
           <TabsContent value="requirements" className="mt-4">
             <RequirementsTab
