@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
@@ -126,24 +127,36 @@ export function parseCodexQuota(result: any, profileId: string, now = new Date()
 /** Read-only JSON-RPC. No thread, turn, model prompt, credential scraping or reset-credit redemption. */
 export async function queryCodexQuota(profileId: string, env = process.env, command = 'codex', timeoutMs = 8000): Promise<ExecutorObservation> {
   const observedAt = new Date()
+  const result = await readCodexStatus(env, command, timeoutMs, 'account/rateLimits/read')
+  if (!result) return { ...failureObservation('codex',profileId,'unknown_failure','unsupported'), failure:null, reason:'Quota status unavailable or unsupported by this executor version/authentication mode.' }
+  return parseCodexQuota(result, profileId, observedAt)
+}
+
+export async function verifyCodexSession(env: NodeJS.ProcessEnv, threadId: string, cwd: string) {
+  const result = await readCodexStatus(env, 'codex', 8000, 'thread/read', { threadId, includeTurns: false }) as { thread?: { id?: string; cwd?: string } } | null
+  if (result?.thread?.id !== threadId || !result.thread.cwd) return false
+  try { return await realpath(result.thread.cwd) === await realpath(cwd) }
+  catch { return false }
+}
+
+function readCodexStatus(env: NodeJS.ProcessEnv, command: string, timeoutMs: number, method: string, params?: object): Promise<unknown> {
   return new Promise(resolve => {
     const child = spawn(command,['app-server','--stdio'],{ env, stdio:['pipe','pipe','pipe'] })
     let settled = false, pending = '', total = 0
-    const unknown = () => ({ ...failureObservation('codex',profileId,'unknown_failure','unsupported'), failure:null, reason:'Quota status unavailable or unsupported by this executor version/authentication mode.' })
-    const finish = (value: ExecutorObservation) => { if (settled) return; settled=true; clearTimeout(timer); child.kill('SIGTERM'); const kill=setTimeout(()=>child.kill('SIGKILL'),1000); kill.unref(); child.once('close',()=>clearTimeout(kill)); resolve(value) }
-    const timer = setTimeout(()=>finish(unknown()),timeoutMs)
-    child.on('error',()=>finish(unknown())); child.on('close',()=>finish(unknown()))
-    child.stdin.on('error',()=>finish(unknown()))
+    const finish = (value: unknown) => { if (settled) return; settled=true; clearTimeout(timer); child.kill('SIGTERM'); const kill=setTimeout(()=>child.kill('SIGKILL'),1000); kill.unref(); child.once('close',()=>clearTimeout(kill)); resolve(value) }
+    const timer = setTimeout(()=>finish(null),timeoutMs)
+    child.on('error',()=>finish(null)); child.on('close',()=>finish(null))
+    child.stdin.on('error',()=>finish(null))
     child.stderr.on('data',()=>{ /* Never retain provider diagnostics or account identifiers. */ })
     const send = (value: unknown) => child.stdin.write(JSON.stringify(value)+'\n')
     child.once('spawn',()=>send({id:1,method:'initialize',params:{clientInfo:{name:'task_weaver_quota',version:APPLICATION_VERSION}}}))
     child.stdout.on('data',(chunk: Buffer)=>{
-      total += chunk.length; if (total > 512*1024) return finish(unknown())
+      total += chunk.length; if (total > 512*1024) return finish(null)
       pending += chunk.toString('utf8')
       const lines=pending.split('\n'); pending=lines.pop()!
       for (const line of lines) { let value:any; try { value=JSON.parse(line) } catch { continue }
-        if(value.id===1) { if(value.error) return finish(unknown()); send({method:'initialized'}); send({id:2,method:'account/rateLimits/read'}) }
-        if(value.id===2) return finish(value.error ? unknown() : parseCodexQuota(value.result ?? {},profileId,observedAt))
+        if(value.id===1) { if(value.error) return finish(null); send({method:'initialized'}); send({id:2,method,params}) }
+        if(value.id===2) return finish(value.error ? null : value.result)
       }
     })
   })

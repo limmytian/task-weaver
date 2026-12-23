@@ -1,4 +1,4 @@
-import { index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { index, jsonb, uniqueIndex, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core';
 import { projects } from './projects';
 
 export const thinWorkers = pgTable('thin_workers', {
@@ -14,3 +14,18 @@ export const thinWorkers = pgTable('thin_workers', {
   activityReason: text('activity_reason'),
   retryAt: timestamp('retry_at', { withTimezone: true }),
 }, table => [index('idx_thin_workers_project_heartbeat').on(table.projectId, table.heartbeatAt)]);
+
+export const workerQuotaSources = pgTable('worker_quota_sources', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  actorId: text('actor_id').notNull(),
+  source: text('source').notNull(),
+  state: text('state', { enum: ['unknown', 'available', 'cooldown', 'auth', 'billing'] }).notNull().default('unknown'),
+  observedAt: timestamp('observed_at', { withTimezone: true }),
+  retryAt: timestamp('retry_at', { withTimezone: true }),
+  refreshAt: timestamp('refresh_at', { withTimezone: true }),
+  probe: uuid('probe'),
+  probeUntil: timestamp('probe_until', { withTimezone: true }),
+  workerId: uuid('worker_id'),
+  windows: jsonb('windows').$type<Array<{ minutes: number | null; remaining: number | null; resetAt: string | null }>>().notNull().default([]),
+}, table => [uniqueIndex('worker_quota_scope').on(table.projectId, table.actorId, table.source)]);

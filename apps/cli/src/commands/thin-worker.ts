@@ -39,7 +39,7 @@ export function registerThinWorker(program: Command) {
     .option('--requirement <id>', 'restrict acquisition to one requirement')
     .requiredOption('--model <model>', 'Codex model')
     .option('--think <effort>', 'Codex reasoning effort', 'low')
-    .option('--refresh-quota', 'check a local quota block with no known reset once at startup')
+    .option('--refresh-quota', 'request one fresh quota observation at startup')
     .option('--once', 'process at most one task')
     .option('--git-name <name>', 'signoff name for task Git delivery')
     .option('--git-email <email>', 'signoff email for task Git delivery')
@@ -79,9 +79,9 @@ export function registerThinWorker(program: Command) {
           if (options.once && ['attention', 'cooldown'].includes(outcome.state)) process.exitCode = 1
           if (options.once || controller.signal.aborted) break
           if (outcome.state === 'cooldown') {
-            // Long waits re-read local state only. Queue events cannot trigger a quota probe.
+            // Check for manual requests without contacting the provider before reset.
             const wait = outcome.retryAt ? Math.max(0, Date.parse(outcome.retryAt) - Date.now()) : poll * 1000
-            await delay(Math.min(86400000, wait), undefined, { signal: controller.signal }).catch(() => undefined)
+            await delay(Math.min(10000, wait), undefined, { signal: controller.signal }).catch(() => undefined)
           } else await wake!.wait(poll * 1000, controller.signal)
         } while (!controller.signal.aborted)
       } finally {

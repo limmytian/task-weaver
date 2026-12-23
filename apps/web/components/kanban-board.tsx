@@ -341,6 +341,8 @@ function KanbanColumn({
   onTaskClick: (id: string) => void;
   showReqLabel: boolean;
 }) {
+  const quota = trpc.worker.quotaOverview.useQuery({ projectId: input.projectId }, { enabled, refetchInterval: 15000 });
+  const waits = new Map(quota.data?.flatMap(source => source.waiting.map(wait => [wait.taskId, wait.paused ? "Resume paused" : source.retryAt ? `Quota · ${new Date(source.retryAt).toLocaleString()}` : "Waiting for quota"] as const)));
   const container = useRef<HTMLDivElement>(null);
   const sentinel = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
@@ -403,6 +405,7 @@ function KanbanColumn({
             <DraggableTaskCard
               key={task.id}
               task={task}
+              quotaWait={waits.get(task.id)}
               onClick={() => onTaskClick(task.id)}
               draggable={droppable}
               reqColor={REQ_COLORS[[...task.requirementId].reduce((sum, c) => sum + c.charCodeAt(0), 0) % REQ_COLORS.length]}
@@ -425,13 +428,14 @@ function KanbanColumn({
 }
 
 function DraggableTaskCard({
-  task,
+  task, quotaWait,
   onClick,
   draggable = true,
   reqColor,
   showReqLabel,
 }: {
   task: BoardTask;
+  quotaWait?: string;
   onClick: () => void;
   draggable?: boolean;
   reqColor?: string;
@@ -486,6 +490,7 @@ function DraggableTaskCard({
           <CardTitle className={cn("break-words text-sm font-medium leading-snug", isCancelled && "line-through")}>
             {task.title}
           </CardTitle>
+          {quotaWait && <Badge variant="secondary">{quotaWait}</Badge>}
         </CardHeader>
         <CardContent className="px-3 pb-3">
           {task.description && (

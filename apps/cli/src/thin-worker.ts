@@ -1,3 +1,5 @@
+import { fingerprint, quotaReport, readCheckpoint, saveCheckpoint, sharedPreflight, type QuotaReport } from './thin-quota.js'
+import type { CompositeWorkspace } from './repository-workspace.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, open, rm, stat, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
@@ -5,7 +7,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ApiError, ApiTransportError, request } from './client.js'
 import type { Config } from './config.js'
-import { ExecutorSignalCollector, queryCodexQuota, quotaDeadline } from './executor-availability.js'
+import { ExecutorSignalCollector, queryCodexQuota, quotaDeadline, verifyCodexSession } from './executor-availability.js'
 import { CodexUsageCollector, unknownUsage } from './agent-usage.js'
 import type { AgentUsageSummary } from '@task-weaver/contracts'
 import { ThinSandboxDiagnostic } from './thin-sandbox-diagnostic.js'
@@ -20,11 +22,11 @@ import { workerAcceptanceDecisionSchema, workerPlanSchema } from '@task-weaver/c
 
 interface ThinAttempt { id: string; workerId: string; requirementId: string; taskId: string; planRevision: number }
 interface ThinTask { id: string; title: string; description: string | null; requirementId: string; tags: string[] | null }
-interface ThinLane { attempt: ThinAttempt | null; task: ThinTask | null; token?: string }
+interface ThinLane { resumedFrom?: string; attempt: ThinAttempt | null; task: ThinTask | null; token?: string }
 export type ThinOnceOutcome = { state: 'empty' | 'completed' | 'attention' | 'cooldown'; taskId?: string; attemptId?: string; reason?: string; workspacePath?: string; retryAt?: string | null; usage?: 'known' | 'unknown' }
 export interface ThinExecutor {
-  preflight(environment: NodeJS.ProcessEnv): Promise<{ blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
-  execute(input: { prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
+  preflight(environment: NodeJS.ProcessEnv): Promise<{ observation?: QuotaReport; blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
+  execute(input: { sessionId?: string; prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ sessionId?: string; observation?: QuotaReport; ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
 }
 
 async function readBoundedJson(path: string, limit: number) {
@@ -51,30 +53,36 @@ export function codexThinExecutor(): ThinExecutor {
       const version = await runCommand('codex', ['--version'], { env: environment, timeoutMs: 5000, maxOutputBytes: 1024 })
       if (!version.ok) return { blocked: true, reason: 'Codex is unavailable', retryAt: null }
       const observation = await queryCodexQuota(createHash('sha256').update(environment.CODEX_HOME ?? 'codex').digest('hex'), environment)
-      return { blocked: observation.state !== 'available', reason: observation.reason, retryAt: observation.resetAt, usage: observation.state === 'unknown' ? 'unknown' : 'known' }
+      return { observation: quotaReport(observation, observation.resetAt), blocked: observation.state !== 'available', reason: observation.reason, retryAt: observation.resetAt, usage: observation.state === 'unknown' ? 'unknown' : 'known' }
     },
     async execute(input) {
+      if (input.sessionId && !await verifyCodexSession(input.environment, input.sessionId, input.cwd))
+        return { ok: false, quotaBlocked: false, reason: 'Original Codex session is missing or its working directory changed. Inspect the preserved workspace.' }
       const controller = new AbortController()
       const collector = new ExecutorSignalCollector('codex', 'thin-worker', () => controller.abort(new Error('Executor resources unavailable')))
       const diagnostic = new ThinSandboxDiagnostic()
       const tokenUsage = new CodexUsageCollector()
       const signal = AbortSignal.any([input.signal, controller.signal])
-      const args = ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, input.prompt]
+      const args = ['exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, ...(input.sessionId ? ['resume', input.sessionId, 'Continue the interrupted task from the preserved session and workspace. Verify existing progress before continuing. Do not repeat completed actions.'] : [input.prompt])]
       const result = await runCommand('codex', args, { cwd: input.cwd, env: input.environment, signal, timeoutMs: input.timeoutMs, maxOutputBytes: 0, onStdout: chunk => { collector.push('stdout', chunk); diagnostic.push(chunk); tokenUsage.push(chunk) }, onStderr: chunk => collector.push('stderr', chunk) })
       const observation = collector.finish()
+      if (input.sessionId && tokenUsage.sessionId !== input.sessionId && !observation)
+        return { ok: false, quotaBlocked: false, reason: 'Original Codex session could not be verified. Inspect the preserved workspace.' }
+      let statusObservation = observation
       let retryAt = observation && quotaDeadline(observation)
       if (observation?.state === 'cooling_down' && !retryAt && !input.signal.aborted) {
         const status = await queryCodexQuota(observation.profileId, input.environment)
         retryAt = quotaDeadline(status)
+        if (status.state === 'cooling_down') statusObservation = status
       }
-      return { retryAt, ok: result.ok && !observation, reason: observation?.reason ?? (result.timedOut ? 'Executor timed out' : input.signal.aborted ? 'Execution authority or connection ended' : result.ok ? 'Executor completed' : 'Executor exited without a usable result'), quotaBlocked: observation?.state === 'cooling_down' || observation?.state === 'action_required', diagnostic: diagnostic.finish(), tokenUsage: tokenUsage.finish(result.ok && !observation) }
+      return { sessionId: tokenUsage.sessionId, observation: statusObservation ? quotaReport(statusObservation, retryAt) : undefined, retryAt, ok: result.ok && !observation, reason: observation?.reason ?? (result.timedOut ? 'Executor timed out' : input.signal.aborted ? 'Execution authority or connection ended' : result.ok ? 'Executor completed' : 'Executor exited without a usable result'), quotaBlocked: observation?.state === 'cooling_down' || observation?.state === 'action_required', diagnostic: diagnostic.finish(), tokenUsage: tokenUsage.finish(result.ok && !observation) }
     },
   }
 }
 
 export type ThinWorkerPhase = 'preflight' | 'acquiring' | 'preparing' | 'executing' | 'publishing'
 
-export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; refreshQuota?: boolean; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
+export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; quotaSource?: string; refreshQuota?: boolean; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
   if (!options.config.apiKey || !options.config.nodeId) throw new Error('Thin worker requires an API key and node identity')
   const credential = { apiUrl: options.config.apiUrl, apiKey: options.config.apiKey }
   const workerId = options.workerId ?? randomUUID()
@@ -90,21 +98,35 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
   try {
     await options.onPhase?.('preflight')
     const codexHome = environment.CODEX_HOME ?? ''
-    const cooldown = await readThinCooldown(options.config.nodeId, codexHome)
-    if (cooldown === 'manual' && !options.refreshQuota)
-      return { state: 'cooldown', reason: 'Automatic checks paused. Restart with --refresh-quota after checking quota and credentials.', retryAt: null, usage: 'unknown' }
-    if (cooldown && cooldown !== 'manual') return { state: 'cooldown', reason: 'Executor is cooling down', retryAt: cooldown, usage: 'unknown' }
-    const preflight = await executor.preflight(environment)
-    const usage = preflight.usage ?? 'unknown'
-    if (preflight.blocked) return { state: 'cooldown', reason: preflight.reason, retryAt: await writeThinCooldown(options.config.nodeId, codexHome, preflight.retryAt), usage }
-    if (cooldown === 'manual') {
-      if (usage !== 'known') return { state: 'cooldown', reason: 'Quota recovery could not be verified', retryAt: null, usage }
-      await clearManualCooldown(options.config.nodeId, codexHome)
+    let quotaId: string | undefined
+    let usage: 'known' | 'unknown'
+    if (!options.executor || options.quotaSource) {
+      const binding = options.quotaSource ?? process.env.TW_QUOTA_SOURCE
+      const source = fingerprint(binding ? ['shared', binding] : ['local', options.config.nodeId, codexHome])
+      const status = await sharedPreflight({ projectId: options.projectId, workerId, nodeId: options.config.nodeId, source, refresh: options.refreshQuota }, credential, executor, environment, controller.signal)
+      if (status.blocked) return { state: 'cooldown', reason: status.reason, retryAt: status.retryAt, usage: status.usage }
+      quotaId = status.quotaId
+      usage = status.usage
+    } else {
+      const cooldown = await readThinCooldown(options.config.nodeId, codexHome)
+      if (cooldown === 'manual' && !options.refreshQuota)
+        return { state: 'cooldown', reason: 'Automatic checks paused. Restart with --refresh-quota after checking quota and credentials.', retryAt: null, usage: 'unknown' }
+      if (cooldown && cooldown !== 'manual') return { state: 'cooldown', reason: 'Executor is cooling down', retryAt: cooldown, usage: 'unknown' }
+      const preflight = await executor.preflight(environment)
+      usage = preflight.usage ?? 'unknown'
+      if (preflight.blocked) return { state: 'cooldown', reason: preflight.reason, retryAt: await writeThinCooldown(options.config.nodeId, codexHome, preflight.retryAt), usage }
+      if (cooldown === 'manual') {
+        if (usage !== 'known') return { state: 'cooldown', reason: 'Quota recovery could not be verified', retryAt: null, usage }
+        await clearManualCooldown(options.config.nodeId, codexHome)
+      }
     }
     await options.onPhase?.('acquiring')
-    const lane = await request<ThinLane>('POST', '/api/v1/thin-workers/acquire', { projectId: options.projectId, ...(options.requirementId ? { requirementId: options.requirementId } : {}), workerId, nodeId: options.config.nodeId, executor: 'codex', model: options.model, durationSeconds: 120 }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
+    const lane = await request<ThinLane>('POST', '/api/v1/thin-workers/acquire', { quotaId, projectId: options.projectId, ...(options.requirementId ? { requirementId: options.requirementId } : {}), workerId, nodeId: options.config.nodeId, executor: 'codex', model: options.model, durationSeconds: 120 }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
     if (!lane.attempt || !lane.task || !lane.token) return { state: 'empty', usage }
     const attempt = lane.attempt, task = lane.task, fence = { attemptId: attempt.id, workerId, token: lane.token }
+    let checkpointWorkspace: CompositeWorkspace | undefined
+    let scope = '', inputs: string | undefined
+    let phase: 'execution' | 'acceptance' | 'conflict' = 'execution'
     let blockedExecution: { reason: string; retryAt: string | null } | undefined
     const execute = async (input: Parameters<ThinExecutor['execute']>[0]) => {
       const processId = randomUUID(), startedAt = new Date().toISOString()
@@ -117,11 +139,27 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       }
       await report(0, 'running', unknownUsage(), null)
       const result = await executor.execute(input)
-      if (result.quotaBlocked) {
-        const retryAt = await writeThinCooldown(options.config.nodeId!, codexHome, result.retryAt ?? null, Date.now(), 'execution')
-        blockedExecution = { reason: result.reason, retryAt }
-      }
       await report(1, result.ok ? 'succeeded' : 'failed', result.tokenUsage ?? unknownUsage(), new Date().toISOString())
+      if (result.quotaBlocked) {
+        let retryAt = result.retryAt ?? null
+        blockedExecution = { reason: result.reason, retryAt }
+        if (quotaId) {
+          let resumable = false
+          const sessionId = result.sessionId ?? input.sessionId
+          if (sessionId && checkpointWorkspace && phase !== 'conflict') {
+            try { await saveCheckpoint(attempt.id, { sessionId, workspace: checkpointWorkspace, scope, inputs }); resumable = true }
+            catch { /* Keep the task reserved for human inspection. */ }
+          }
+          const observation = result.observation ?? { state: 'cooldown', retryAt, windows: [] }
+          blockedExecution.reason = 'Quota suspension unconfirmed. Inspect the attempt before retrying.'
+          const saved = await request<{ resumable: boolean; retryAt: string | null }>('POST', '/api/v1/thin-workers/quota/suspend',
+            { ...fence, quotaId, model: options.model, phase, resumable, observation }, { credential, signal: AbortSignal.timeout(10000) })
+          blockedExecution = { reason: saved.resumable ? 'Waiting for quota. Start a resident worker on this node to continue automatically.' : 'Quota blocked. Inspect the session, workspace and delivery in Workers.', retryAt: saved.retryAt }
+        } else {
+          retryAt = await writeThinCooldown(options.config.nodeId!, codexHome, retryAt, Date.now(), 'execution')
+          blockedExecution.retryAt = retryAt
+        }
+      }
       return result
     }
     let workspacePath: string | undefined
@@ -132,8 +170,8 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
     }, options.heartbeatIntervalMs ?? 30000)
     const finish = async (reason: string): Promise<ThinOnceOutcome> => {
       if (blockedExecution) reason = blockedExecution.reason
-      const handoff = workspacePath ? `${reason}. Local workspace on ${options.config.nodeId}: ${workspacePath}` : reason
-      if (!controller.signal.aborted) {
+      const handoff = workspacePath ? `${reason.replace(/\.$/, '')}. Local workspace on ${options.config.nodeId}: ${workspacePath}` : reason
+      if (!controller.signal.aborted && !(quotaId && blockedExecution)) {
         try { await request('POST', '/api/v1/thin-workers/release', { ...fence, resultKey: randomUUID(), reason: handoff }, { credential, signal: AbortSignal.timeout(10000) }) } catch { /* The lease may have expired or the release may have committed. */ }
       }
       const retryAt = blockedExecution?.retryAt
@@ -145,8 +183,13 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       const requirement = await request<{ id: string; title: string; description: string | null }>('GET', `/api/v1/requirements/${attempt.requirementId}`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
       const rawEntries = await request<unknown[]>('GET', `/api/v1/requirements/${attempt.requirementId}/repositories`, undefined, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
       const entries = normalizeRequirementRepositoryEntries(rawEntries)
-      const workspace = await provisionThinWorkspace({ config: options.config, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, entries, assertAuthority: heartbeat, signal: controller.signal })
+      scope = fingerprint([credential.apiUrl, options.projectId, task.id, attempt.requirementId, attempt.planRevision, options.model, options.effort, codexHome, quotaId, entries.map(e => [e.link.id, e.repository.id, e.repository.canonicalKey, e.link.workingBranch, e.link.baseBranch])])
+      const saved = lane.resumedFrom ? await readCheckpoint(lane.resumedFrom, scope, options.projectId, task.id).catch(() => null) : null
+      if (lane.resumedFrom && !saved) return finish('Saved session or workspace is missing or changed. Inspect the original attempt before retrying.')
+      const workspace = saved?.workspace ?? await provisionThinWorkspace({ config: options.config, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, entries, assertAuthority: heartbeat, signal: controller.signal })
+      checkpointWorkspace = workspace
       workspacePath = workspace.rootPath
+      if (saved) await verifyThinWorkspaceBaselines({ config: options.config, workspace, entries, assertAuthority: heartbeat, signal: controller.signal })
       const coordinator = task.tags?.includes('worker:coordinator') === true
       const acceptance = task.tags?.includes('worker:acceptance') === true
       if (task.tags?.includes('worker:integration')) {
@@ -158,6 +201,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
         for (const source of input.sources) {
           const version = await deliverThinVersion({ config: options.config, workspace, entries, source, fence, identity: options.gitIdentity, assertAuthority: heartbeat, signal: controller.signal,
             resolveConflict: async cwd => {
+              phase = 'conflict'
               const resolution = await execute({ prompt: 'Resolve the current Git merge conflicts in this integration worktree. Preserve both accepted requirement and target branch changes, stage all resolved files, and do not commit, push, access credentials, or perform external side effects.', cwd, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
               if (!resolution.ok || controller.signal.aborted) throw new Error('Merge conflict resolution failed; inspect the preserved workspace')
             },
@@ -180,47 +224,52 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
           await request('POST', '/api/v1/thin-workers/acceptance/snapshot', { ...fence, repositoryId: repository.repositoryId, expectedHead: repository.headCommit }, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) })
         }
         const response = await request<{ inputs: Array<{ taskId: string; outputId: string; documentId: string; fileVersion: number; sha256: string; sizeBytes: number; mimeType: string; originalFilename: string; kind: 'worker' | 'human'; attemptId: string | null; gitDeliveries: Array<{ repositoryId: string; commit: string }> }> }>('POST', '/api/v1/thin-workers/inputs', fence, { credential, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) })
-        const inputRoot = join(workspace.rootPath, 'inputs'); await mkdir(inputRoot, { mode: 0o700 })
-        const packages: string[] = []
-        const integrated: Record<string, { attemptId: string; deliveries: Array<{ repositoryId: string; commit: string }> }> = {}
-        const manifest: Array<Record<string, unknown>> = []
-        for (const input of response.inputs) {
-          if (!/^[0-9a-f-]{36}$/i.test(input.outputId) || !/^[0-9a-f-]{36}$/i.test(input.documentId) || !Number.isSafeInteger(input.fileVersion) || input.fileVersion < 1 || !/^[a-f0-9]{64}$/.test(input.sha256) || !Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0 || input.sizeBytes > 50 * 1024 * 1024) throw new Error('Invalid acceptance evidence metadata')
-          await heartbeat()
-          const query = new URLSearchParams({ fileVersion: String(input.fileVersion) })
-          const download = await fetch(`${credential.apiUrl}/api/v1/documents/${input.documentId}/file?${query}`, { headers: { authorization: `Bearer ${credential.apiKey}` }, redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) })
-          if (!download.ok || !download.body) throw new Error('Acceptance evidence download failed')
-          const reader = download.body.getReader(), chunks: Buffer[] = []
-          let size = 0
-          try {
-            for (;;) {
-              const part = await reader.read()
-              if (part.done) break
-              size += part.value.byteLength
-              if (size > input.sizeBytes || size > 50 * 1024 * 1024) throw new Error('Acceptance evidence exceeds its declared size')
-              chunks.push(Buffer.from(part.value))
+        phase = 'acceptance'
+        inputs = fingerprint(response.inputs)
+        if (saved && saved.inputs !== inputs) return finish('Acceptance evidence changed. Inspect the interrupted review.')
+        if (!saved) {
+          const inputRoot = join(workspace.rootPath, 'inputs'); await mkdir(inputRoot, { mode: 0o700 })
+          const packages: string[] = []
+          const integrated: Record<string, { attemptId: string; deliveries: Array<{ repositoryId: string; commit: string }> }> = {}
+          const manifest: Array<Record<string, unknown>> = []
+          for (const input of response.inputs) {
+            if (!/^[0-9a-f-]{36}$/i.test(input.outputId) || !/^[0-9a-f-]{36}$/i.test(input.documentId) || !Number.isSafeInteger(input.fileVersion) || input.fileVersion < 1 || !/^[a-f0-9]{64}$/.test(input.sha256) || !Number.isSafeInteger(input.sizeBytes) || input.sizeBytes < 0 || input.sizeBytes > 50 * 1024 * 1024) throw new Error('Invalid acceptance evidence metadata')
+            await heartbeat()
+            const query = new URLSearchParams({ fileVersion: String(input.fileVersion) })
+            const download = await fetch(`${credential.apiUrl}/api/v1/documents/${input.documentId}/file?${query}`, { headers: { authorization: `Bearer ${credential.apiKey}` }, redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) })
+            if (!download.ok || !download.body) throw new Error('Acceptance evidence download failed')
+            const reader = download.body.getReader(), chunks: Buffer[] = []
+            let size = 0
+            try {
+              for (;;) {
+                const part = await reader.read()
+                if (part.done) break
+                size += part.value.byteLength
+                if (size > input.sizeBytes || size > 50 * 1024 * 1024) throw new Error('Acceptance evidence exceeds its declared size')
+                chunks.push(Buffer.from(part.value))
+              }
+            } finally { await reader.cancel().catch(() => undefined) }
+            const bytes = Buffer.concat(chunks)
+            if (bytes.length !== input.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== input.sha256) throw new Error('Acceptance evidence checksum mismatch')
+            const filename = `${input.outputId}.${input.kind === 'worker' ? 'json' : 'bin'}`
+            const path = join(inputRoot, filename)
+            const file = await open(path, 'wx', 0o600)
+            try { await file.writeFile(bytes) } finally { await file.close() }
+            manifest.push({ taskId: input.taskId, outputId: input.outputId, filename, kind: input.kind, mimeType: input.mimeType, originalFilename: input.originalFilename, sha256: input.sha256 })
+            if (input.kind === 'worker') {
+              packages.push(path)
+              if (input.attemptId && input.gitDeliveries?.length) integrated[path] = { attemptId: input.attemptId, deliveries: input.gitDeliveries }
             }
-          } finally { await reader.cancel().catch(() => undefined) }
-          const bytes = Buffer.concat(chunks)
-          if (bytes.length !== input.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== input.sha256) throw new Error('Acceptance evidence checksum mismatch')
-          const filename = `${input.outputId}.${input.kind === 'worker' ? 'json' : 'bin'}`
-          const path = join(inputRoot, filename)
-          const file = await open(path, 'wx', 0o600)
-          try { await file.writeFile(bytes) } finally { await file.close() }
-          manifest.push({ taskId: input.taskId, outputId: input.outputId, filename, kind: input.kind, mimeType: input.mimeType, originalFilename: input.originalFilename, sha256: input.sha256 })
-          if (input.kind === 'worker') {
-            packages.push(path)
-            if (input.attemptId && input.gitDeliveries?.length) integrated[path] = { attemptId: input.attemptId, deliveries: input.gitDeliveries }
           }
+          await writeFile(join(inputRoot, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+          if (packages.length) await applyThinDeliveries({ workspace, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, packages, integrated, assertAuthority: heartbeat, assertBaseline: () => verifyThinWorkspaceBaselines({ config: options.config, workspace, entries, assertAuthority: heartbeat, signal: controller.signal }) })
         }
-        await writeFile(join(inputRoot, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
-        if (packages.length) await applyThinDeliveries({ workspace, projectId: options.projectId, requirementId: attempt.requirementId, taskId: task.id, attemptId: attempt.id, planRevision: attempt.planRevision, packages, integrated, assertAuthority: heartbeat, assertBaseline: () => verifyThinWorkspaceBaselines({ config: options.config, workspace, entries, assertAuthority: heartbeat, signal: controller.signal }) })
       }
       const planInstructions = coordinator ? `\nThis is a coordinator task. Write plan.json at the workspace root using this shape: {"projectId":"${options.projectId}","requirements":[{"key":"current","existingId":"${attempt.requirementId}","tasks":[{"key":"implementation","title":"...","description":"..."},{"key":"acceptance","title":"...","tags":["worker:acceptance"],"dependsOn":["implementation"]}]}]}. Include one acceptance task that directly depends on every implementation task.${entries.length ? ' Include one final integration task tagged worker:integration that depends on the acceptance task; acceptance must not depend on integration.' : ' This requirement has no linked repository, so do not create an integration task.'} Only create new tasks in this requirement; do not include documents, assignments, existing tasks or slices. Record contracts and acceptance criteria in the task descriptions and result.md.` : ''
       const acceptanceInstructions = acceptance ? '\nThis is an acceptance task. Review the verified dependency artifacts under inputs/ and the staged integration workspace. The manifest identifies each input and its kind. For a worker input, the JSON delivery package report field contains the text captured from that task\'s workspace-root result.md; repository patches are in its repositories array. This is evidence of what the worker delivered, not independent proof that its claims are correct. Human inputs retain their original file format. Run appropriate checks and explain the evidence and any unresolved findings in result.md. Write decision.json at the workspace root as {"decision":"accept" or "changes_requested","summary":"..."}. Use changes_requested whenever findings remain or evidence is insufficient.' : ''
       const prompt = `You are executing one bounded Task Weaver task. Work only in this isolated workspace. Do not use TW credentials, push, merge, commit, or perform external side effects. Leave repository changes uncommitted and write a concise result.md at the workspace root describing changes, verification and limitations. Do not claim completion without evidence.\nRequirement: ${requirement.title}\n${requirement.description ?? ''}\nTask: ${task.title}\n${task.description ?? ''}\nWorkspace: ${workspace.rootPath}\nRepository manifest: ${workspace.manifestPath}${planInstructions}${acceptanceInstructions}`
       await options.onPhase?.('executing')
-      const execution = await execute({ prompt, cwd: workspace.rootPath, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
+      const execution = await execute({ sessionId: saved?.sessionId, prompt, cwd: workspace.rootPath, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
       if (!execution.ok || controller.signal.aborted) return finish(execution.reason)
       await options.onPhase?.('publishing')
       await heartbeat()
@@ -242,11 +291,12 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
       if ((coordinator || acceptance) && !reportExists) return finish(execution.diagnostic ?? 'Coordinator or acceptance task exited without its required report')
       const decision = acceptance ? workerAcceptanceDecisionSchema.parse(await readBoundedJson(join(workspace.rootPath, 'decision.json'), 16384)) : null
       if (!patches.length && !reportExists) return finish(execution.diagnostic ?? 'Executor exited without a task artifact')
-      const packagePath = await packageThinArtifacts(workspace, patches, heartbeat, reportExists ? reportPath : undefined)
+      const packagePath = await packageThinArtifacts(workspace, patches, heartbeat, reportExists ? reportPath : undefined, saved ? attempt.id : undefined)
       if (options.gitIdentity && !coordinator && !acceptance) {
         for (const patch of patches) {
           const delivery = await deliverThinGitRepository({ config: options.config, workspace, entries, repositoryId: patch.repositoryId, fence, identity: options.gitIdentity, message: `Complete task ${task.id}`, assertAuthority: heartbeat, signal: controller.signal,
             resolveConflict: async cwd => {
+              phase = 'conflict'
               const resolution = await execute({ prompt: 'Resolve the current Git merge conflicts in this task worktree. Preserve both task and requirement changes, stage all resolved files, and do not commit, push, access credentials, or perform external side effects.', cwd, environment, model: options.model, effort: options.effort, signal: controller.signal, timeoutMs: options.timeoutMs })
               if (!resolution.ok || controller.signal.aborted) throw new Error('Merge conflict resolution failed; inspect the preserved workspace')
             },

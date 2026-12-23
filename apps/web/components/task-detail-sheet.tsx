@@ -1,5 +1,7 @@
 "use client";
 
+import { WorkerQuota } from "./worker-quota";
+
 import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
@@ -192,6 +194,7 @@ export function TaskDetailSheet({
           <SheetTitle className="pr-10 text-left text-lg leading-snug sm:pr-8 sm:text-xl">
             {task.title}
           </SheetTitle>
+          {effectiveProjectId && task.status === "in_progress" && <WorkerQuota projectId={effectiveProjectId} taskId={task.id} />}
           {task.requirement && (
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1">
               <ClipboardList className="h-3 w-3" />

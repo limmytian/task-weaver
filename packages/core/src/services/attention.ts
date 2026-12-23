@@ -68,7 +68,7 @@ export function createAttentionService(context: VerifiedRequestContext) {
           eq(workerAttempts.requirementId, requirements.id), eq(workerAttempts.projectId, requirements.projectId),
           eq(tasks.requirementId, requirements.id), eq(tasks.projectId, requirements.projectId), taskResourcePredicate(authority),
           notInArray(tasks.status, ["done", "cancelled"]),
-          or(eq(workerAttempts.status, "attention"), and(eq(workerAttempts.status, "running"), sql`${workerAttempts.expiresAt} <= clock_timestamp()`)),
+          or(and(eq(workerAttempts.status, "attention"), sql`(${workerAttempts.result}->>'outcome' IS DISTINCT FROM 'quota' OR ${workerAttempts.result}->>'paused' = 'true')`), and(eq(workerAttempts.status, "running"), sql`${workerAttempts.expiresAt} <= clock_timestamp()`)),
         )));
         const recovery = or(eq(requirements.evidenceNeedsReview, true), inArray(latestPhase, ["manual", "blocked"]), workerRecovery)!;
         const failure = or(executionFailure, daemonFailure, exists(tx.select({ id: requirementRepositories.id }).from(requirementRepositories)

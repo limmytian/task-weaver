@@ -20,6 +20,7 @@ export function unknownUsage(): AgentUsageSummary {
 
 /** Codex exec emits cumulative thread totals; snapshots replace, never add. */
 export class CodexUsageCollector {
+  sessionId?: string
   private decoder = new StringDecoder('utf8')
   private pending = ''
   private skipping = false
@@ -57,6 +58,7 @@ export class CodexUsageCollector {
       this.incomplete = true
       return
     }
+    if (event?.type === 'thread.started' && typeof event.thread_id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(event.thread_id)) this.sessionId ??= event.thread_id
     if (event?.type === 'turn.failed' || event?.type === 'error')
       this.incomplete = true
     if (event?.type === 'turn.started') this.completed = false

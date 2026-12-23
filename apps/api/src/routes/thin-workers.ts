@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { ConflictError, ValidationError, authenticationFailure, createAuthorizedEventStream, createThinWorkerService, workerUsageSchema, workerAcquireSchema, workerFenceSchema, workerAcceptanceSnapshotSchema, workerIntegrationPrepareSchema, workerGitPrepareSchema, workerGitTransitionSchema, workerGitConfirmSchema, workerGitAbandonPreparedSchema, workerGitReconcileSchema, workerHeartbeatSchema, workerOutputSchema, workerPlanSchema, workerPresenceSchema, workerReleaseSchema, workerResolveSchema, workerResultSchema } from '@task-weaver/core';
+import { quotaCheckSchema, quotaSuspendSchema, ConflictError, ValidationError, authenticationFailure, createAuthorizedEventStream, createThinWorkerService, workerUsageSchema, workerAcquireSchema, workerFenceSchema, workerAcceptanceSnapshotSchema, workerIntegrationPrepareSchema, workerGitPrepareSchema, workerGitTransitionSchema, workerGitConfirmSchema, workerGitAbandonPreparedSchema, workerGitReconcileSchema, workerHeartbeatSchema, workerOutputSchema, workerPlanSchema, workerPresenceSchema, workerReleaseSchema, workerResolveSchema, workerResultSchema } from '@task-weaver/core';
 import { z } from 'zod';
 import type { Env } from '../middleware/actor.js';
 
@@ -34,6 +34,16 @@ routes.post('/presence/stop', async c => {
   const input = workerPresenceSchema.safeParse(await c.req.json().catch(() => null));
   if (!input.success) return c.json({ error: 'Invalid worker presence' }, 400);
   return c.json(await createThinWorkerService(c.get('identity')).stopPresence(c.get('db'), input.data));
+});
+routes.post('/quota/check', async c => {
+  const input = quotaCheckSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid quota check' }, 400);
+  return c.json(await createThinWorkerService(c.get('identity')).checkQuota(c.get('db'), input.data));
+});
+routes.post('/quota/suspend', async c => {
+  const input = quotaSuspendSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return c.json({ error: 'Invalid quota suspend' }, 400);
+  return c.json(await createThinWorkerService(c.get('identity')).suspendQuota(c.get('db'), input.data));
 });
 routes.post('/acquire', async c => {
   const input = workerAcquireSchema.safeParse(await c.req.json().catch(() => null));

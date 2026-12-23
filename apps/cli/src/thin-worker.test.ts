@@ -58,3 +58,36 @@ if (process.argv.includes('app-server')) {
     assert.equal(await readFile(marker, 'utf8'), 'q')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('Codex continuation verifies the exact session and workspace before executing resume', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tw-session-check-'))
+  try {
+    const sessionId = '12345678-0000-4000-8000-123456789abc'
+    const marker = join(root, 'resume')
+    await writeFile(join(root, 'codex'), `#!/usr/bin/env node
+if (process.argv.includes('app-server')) {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const { id, method, params } = JSON.parse(line)
+    if (id === 1) console.log(JSON.stringify({ id, result: {} }))
+    if (id === 2 && method === 'thread/read' && params.includeTurns === false)
+      console.log(JSON.stringify({ id, result: { thread: { id: params.threadId, cwd: process.env.SAVED_CWD } } }))
+  })
+} else {
+  const index = process.argv.indexOf('resume')
+  if (index < 0) process.exit(1)
+  const thread_id = process.argv[index + 1]
+  require('node:fs').appendFileSync(process.env.MARKER, thread_id)
+  console.log(JSON.stringify({ type: 'thread.started', thread_id }))
+}
+`, { mode: 0o700 })
+    const execute = (cwd: string) => codexThinExecutor().execute({
+      sessionId, prompt: 'Do not restart', cwd: root, model: 'fixture', effort: 'low', timeoutMs: 3000,
+      signal: new AbortController().signal,
+      environment: { PATH: `${root}:${process.env.PATH}`, MARKER: marker, SAVED_CWD: cwd },
+    })
+    assert.equal((await execute('/wrong')).ok, false)
+    await assert.rejects(readFile(marker), { code: 'ENOENT' })
+    assert.equal((await execute(root)).ok, true)
+    assert.equal(await readFile(marker, 'utf8'), sessionId)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

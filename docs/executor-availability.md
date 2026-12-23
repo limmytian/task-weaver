@@ -1,35 +1,67 @@
 # Executor availability and quota recovery
 
-Task Weaver reports a task Worker's presence and activity separately from its
-agent identity. An online worker may be in quota cooldown. Token totals from
-previous runs do not establish remaining provider allowance, and unavailable or
-unsupported quota information remains unknown.
+The Workers panel shows the last provider observation, affected allowance
+windows, local reset time with time zone and the state of interrupted tasks.
+Presence describes the worker process. Token usage from previous runs cannot
+establish the remaining allowance.
 
 ```bash
 tw worker presence --project <project-id>
 tw worker attempts --project <project-id>
 ```
 
-The Codex executor performs a bounded availability check before acquiring a
-task and observes provider limit errors during execution. It retains cooldown
-on the worker node for the configured Codex home. The latest reset among
-exhausted windows in the default quota bucket determines when to check again.
-An execution error with a reliable reset or retry delay needs no extra query.
-Without either hint the worker requests status once. Restarting during a known
-cooldown preserves the deadline.
+## Configure the quota source
 
-If the reset remains unknown or availability cannot be verified, automatic
-provider checks stop. After checking the account, restart the worker with its
-usual arguments and add `--refresh-quota` to recheck an undated block once.
-A successful check allows normal acquisition. It does not replay an interrupted
-attempt. The flag leaves a future reset in place. Separate nodes do not yet
-coordinate these checks.
+By default the CLI identifies a local source by the node ID and Codex home.
+When several workers in one project run under the same Task Weaver agent and
+share one confirmed allowance, set the same stable, non-secret
+`TW_QUOTA_SOURCE` label on those workers. Use different labels for independent
+allowances. The CLI sends a digest of the binding. The label does not select a
+provider account, change the model or grant execution rights.
 
-Investigate the configured Codex home and account when another login appears to
-have different allowance. A different account can have a different quota; do
-not clear a cooldown or retry uncertain work without checking its cause.
+Run the database migrations and update the API before starting the new CLI.
+Keep a resident worker running on the original node for automatic continuation.
+The browser can close. A worker launched with `--once` reports the interruption
+and exits with a nonzero status. Start a worker with the original node, model,
+reasoning effort, Codex home and project scope to continue.
 
-If an attempt stopped or its result is uncertain, inspect the workspace and any
-external effects before recording a decision with `tw worker resolve`. A retry
-requires an explicit safety assessment. Automatic fallback to another provider
-or model is not implied by a quota error.
+## Check and wait
+
+The worker checks availability before acquisition. The server serializes checks
+per source, leases one check for 30 seconds and reuses a verified available
+observation for up to a minute. A worker that loses the check lease cannot
+replace a newer observation. The latest reset among exhausted windows in the
+default bucket governs the wait. A provider retry delay is relative to the
+observation time. An execution error without a reliable deadline can trigger
+one status read. Unknown availability blocks acquisition.
+
+The worker checks the server for manual requests while waiting. Heartbeats,
+page reloads and the browser countdown make no provider requests. At a known
+deadline one worker checks the source. If all workers are offline, the next
+connected worker performs the overdue check. A new future deadline replaces
+the old one. An unknown reset needs an explicit refresh.
+
+## Intervene
+
+Project managers can use the Workers panel or the task detail view.
+
+- **Refresh quota** requests a new observation from a connected worker. It
+  leaves paused tasks paused. The CLI option `--refresh-quota` requests a check
+  at startup, including during a known cooldown.
+- **Pause auto-resume** keeps the task reserved. **Enable auto-resume** allows
+  continuation when the source and original execution context are ready.
+- **Take over** ends the wait and assigns the in-progress task to you.
+- **Cancel execution** ends the interrupted attempt and leaves business progress
+  unchanged. Decide separately whether to change the task status.
+
+An interrupted attempt loses its lease. The server keeps the task in progress
+and checks permissions, plan, dependencies, model and delivery records before
+granting a fresh lease. The node retains the session reference outside the
+workspace and verifies the original session and working directory before
+running Codex resume. Private session contents stay on the node.
+
+If the workspace or session is missing, the plan changed, or a Git operation
+might have taken effect, inspect the attempt and any external effects. Use the
+recovery controls or `tw worker resolve` after inspection. Reconcile uncertain
+Git deliveries before retrying. The worker never automatically repeats a push
+or starts a replacement session for an interrupted task.

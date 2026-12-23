@@ -1,9 +1,13 @@
 import { router, ordinaryResourceProcedure } from "../init";
 import { createThinWorkerService } from "@task-weaver/core";
 import { z } from "zod";
-import { workerResolveSchema, workerGitReconcileSchema } from "@task-weaver/contracts";
+import { quotaActionSchema, workerResolveSchema, workerGitReconcileSchema } from "@task-weaver/contracts";
 
 export const workerRouter = router({
+  quotaOverview: ordinaryResourceProcedure.input(z.object({ projectId: z.string().uuid() }))
+    .query(({ ctx, input }) => createThinWorkerService(ctx.identity).quotaOverview(ctx.db, input.projectId)),
+  quotaAction: ordinaryResourceProcedure.input(quotaActionSchema)
+    .mutation(({ ctx, input }) => createThinWorkerService(ctx.identity).quotaAction(ctx.db, input)),
   thinWorkers: ordinaryResourceProcedure.input(z.object({ projectId: z.string().uuid() }))
     .query(({ ctx, input }) => createThinWorkerService(ctx.identity).listWorkers(ctx.db, input.projectId)),
   thinAttempts: ordinaryResourceProcedure.input(z.object({ projectId: z.string().uuid(), requirementId: z.string().uuid().optional() }))

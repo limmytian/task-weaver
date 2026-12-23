@@ -1,5 +1,7 @@
 "use client";
 
+import { WorkerQuota } from "./worker-quota";
+
 import Link from "next/link";
 import { useState } from "react";
 import { trpc } from "@/trpc/client";
@@ -19,10 +21,10 @@ export function ThinWorkerStatus({ projectId, requirementId }: { projectId: stri
   const workers = trpc.worker.thinWorkers.useQuery({ projectId }, { refetchInterval: 30000 });
   const attempts = trpc.worker.thinAttempts.useQuery({ projectId, requirementId }, { refetchInterval: 30000 });
 
-  return <ThinWorkerStatusContent projectId={projectId}
+  return <><WorkerQuota projectId={projectId} /><ThinWorkerStatusContent projectId={projectId}
     renderResolution={attemptId => <ResolveAttempt projectId={projectId} attemptId={attemptId} />}
     workers={{ data: workers.error ? undefined : workers.data, isLoading: workers.isLoading, error: workers.error?.message }}
-    attempts={{ data: attempts.error ? undefined : attempts.data, isLoading: attempts.isLoading, error: attempts.error?.message }} />;
+    attempts={{ data: attempts.error ? undefined : attempts.data, isLoading: attempts.isLoading, error: attempts.error?.message }} /></>;
 }
 
 export function ThinWorkerStatusContent({ projectId, workers, attempts, renderResolution }: {
@@ -72,7 +74,7 @@ export function ThinWorkerStatusContent({ projectId, workers, attempts, renderRe
                 <Link className="underline" href={`/projects/usage?project=${projectId}&requirement=${attempt.requirementId}`}>View requirement usage reports</Link>
                 {summary && <p className="whitespace-pre-wrap break-words">{summary}</p>}
                 {outputId ? <p>Shared evidence: {outputId} · <Link className="underline" href={`/projects/${projectId}/requirements/${attempt.requirementId}`}>View delivered work</Link></p> : <p>Shared evidence: unavailable. Local workspace may contain additional evidence.</p>}
-                {(attempt.effectiveStatus === "attention" || attempt.effectiveStatus === "expired") && (
+                {(attempt.effectiveStatus === "attention" || attempt.effectiveStatus === "expired" || (attempt.effectiveStatus === "waiting_quota" && !attempt.result?.resumable)) && (
                   <><p>Inspect the local workspace and any external effects before deciding whether the attempt is safe to retry.</p>{attempt.canResolve && renderResolution?.(attempt.id)}</>
                 )}
               </div>

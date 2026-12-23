@@ -31,7 +31,7 @@ export async function captureThinPatches(workspace: CompositeWorkspace, assertAu
 }
 
 /** Package local patches with their frozen manifest for authenticated artifact upload. */
-export async function packageThinArtifacts(workspace: CompositeWorkspace, patches: Array<{ repositoryId: string; baseCommit: string; branch: string; path: string }>, assertAuthority: () => Promise<void>, reportPath?: string) {
+export async function packageThinArtifacts(workspace: CompositeWorkspace, patches: Array<{ repositoryId: string; baseCommit: string; branch: string; path: string }>, assertAuthority: () => Promise<void>, reportPath?: string, resumedAttemptId?: string) {
   const { open } = await import('node:fs/promises')
   const { constants } = await import('node:fs')
   const { dirname, resolve } = await import('node:path')
@@ -44,6 +44,8 @@ export async function packageThinArtifacts(workspace: CompositeWorkspace, patche
     manifest = JSON.parse(await manifestFile.readFile('utf8'))
   } finally { await manifestFile.close() }
   if (!Array.isArray(manifest.repositories) || manifest.repositories.length !== workspace.repositories.length || workspace.repositories.some(repo => !manifest.repositories.some((entry: any) => entry.repositoryId === repo.repositoryId && entry.baseCommit === repo.headCommit && entry.workingBranch === repo.workingBranch))) throw new Error('Workspace manifest changed')
+  // The preserved worktree belongs to the original attempt. Bind published evidence to the new fence.
+  if (resumedAttemptId) manifest.attemptId = resumedAttemptId
   const directory = resolve(join(workspace.rootPath, 'artifacts'))
   const parts = []
   let total = 0

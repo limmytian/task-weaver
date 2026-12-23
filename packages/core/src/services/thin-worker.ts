@@ -1,3 +1,6 @@
+import { workerQuotaSources } from '@task-weaver/db';
+import { quotaActionSchema, quotaCheckSchema, quotaSuspendSchema } from '@task-weaver/contracts';
+import { coordinateQuota, quotaReady, quotaUpdate } from './worker-quota';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -24,10 +27,13 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function acquisitionChecks(actorId: string, model?: string) {
-  return [
+function acquisitionChecks(actorId: string, model?: string, continuing = false) {
+  const fresh = [
     [sql`NOT EXISTS (SELECT 1 FROM worker_attempts wa WHERE wa.task_id = t.id AND wa.status IN ('running', 'attention'))`, 'Task already has an active or unresolved worker attempt'],
     [sql`t.status = 'todo'`, 'Task must be in To Do to acquire'],
+  ] as const;
+  return [
+    ...continuing ? [] : fresh,
     [sql`r.status IN ('approved', 'in_progress')`, 'Requirement must be approved or in progress'],
     [sql`(t.assignee IS NULL OR (t.assignee_type = 'agent' AND t.assignee = ${actorId}))`, 'Task is assigned to another actor'],
     [sql`NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id = d.depends_on_task_id WHERE d.task_id = t.id AND d.type = 'blocks' AND b.status <> 'done')`, 'Task has unfinished blocking dependencies'],
@@ -44,7 +50,8 @@ function acquisitionChecks(actorId: string, model?: string) {
 }
 
 /** The credential is held by the worker; executors never receive it. */
-export function createThinWorkerService(context: VerifiedRequestContext, options: { forgeFetch?: typeof fetch } = {}) {
+export function createThinWorkerService(context: VerifiedRequestContext, options: { forgeFetch?: typeof fetch; clock?: () => Date } = {}) {
+  const clock = options.clock ?? (() => new Date());
   type Authority = Awaited<ReturnType<typeof resourceAuthority>>;
   type Operation<T> = (tx: Database, authority: Authority) => Promise<T>;
   const withAuthority = <T>(db: Database, run: Operation<T>) => db.transaction(async transaction => {
@@ -74,6 +81,37 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     if (running) throw new ConflictError('Worker already has an unresolved attempt', 0);
 
     const checks = acquisitionChecks(authority.actor.id, input.model);
+    if (input.quotaId) {
+      const [source] = await tx.select().from(workerQuotaSources).where(and(eq(workerQuotaSources.id, input.quotaId), eq(workerQuotaSources.projectId, input.projectId), eq(workerQuotaSources.actorId, authority.actor.id))).for('update');
+      if (!source || !quotaReady(source, clock())) return { attempt: null, task: null };
+      const waits = await tx.select().from(workerAttempts).where(and(
+        eq(workerAttempts.projectId, input.projectId), eq(workerAttempts.actorId, authority.actor.id), eq(workerAttempts.nodeId, input.nodeId),
+        eq(workerAttempts.status, 'attention'), input.requirementId ? eq(workerAttempts.requirementId, input.requirementId) : undefined,
+        sql`${workerAttempts.result}->>'quotaId' = ${source.id} AND ${workerAttempts.result}->>'outcome' = 'quota' AND ${workerAttempts.result}->>'paused' = 'false'`
+      )).orderBy(workerAttempts.createdAt).for('update');
+      for (const wait of waits) {
+        if (!wait.result || wait.result.model !== input.model || !wait.result.resumable) continue;
+        await requireResource(tx, authority, 'task', wait.taskId, 'execution.run');
+        await requireResource(tx, authority, 'task', wait.taskId, 'resource.write');
+        const [eligible] = await tx.execute(sql`
+          SELECT t.id FROM ${tasks} t JOIN ${requirements} r ON r.id = t.requirement_id
+          WHERE t.id = ${wait.taskId} AND t.project_id = ${input.projectId} AND r.project_id = t.project_id
+            AND r.id = ${wait.requirementId} AND r.plan_revision = ${wait.planRevision} AND t.version = ${wait.result.taskVersion}
+            AND t.status = 'in_progress' AND ${sql.join(acquisitionChecks(authority.actor.id, input.model, true).map(([condition]) => condition), sql` AND `)}
+            AND NOT EXISTS (SELECT 1 FROM ${thinGitDeliveries} d WHERE d.attempt_id = ${wait.id})
+          FOR UPDATE OF r,t
+        `);
+        if (!eligible) {
+          await tx.update(workerAttempts).set({ result: { ...wait.result, paused: true, resumable: false, summary: 'Task, plan, prerequisites or delivery changed. Inspect before recovery.' } }).where(eq(workerAttempts.id, wait.id));
+          continue;
+        }
+        await tx.update(workerAttempts).set({ status: 'resolved' }).where(eq(workerAttempts.id, wait.id));
+        const token = `twa_${randomBytes(32).toString('hex')}`;
+        const [attempt] = await tx.insert(workerAttempts).values({ projectId: input.projectId, requirementId: wait.requirementId, taskId: wait.taskId, actorId: authority.actor.id, credentialId: context.credential.id, workerId: input.workerId, nodeId: input.nodeId, tokenHash: digest(token), planRevision: wait.planRevision, result: { quotaId: source.id, resumedFrom: wait.id }, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).returning();
+        const [task] = await tx.select().from(tasks).where(eq(tasks.id, wait.taskId));
+        return { attempt: publicAttempt(attempt!), task, token, resumedFrom: wait.id };
+      }
+    }
     const [candidate] = await tx.execute(sql`
       SELECT t.id AS task_id, r.plan_revision FROM ${tasks} t JOIN ${requirements} r ON r.id = t.requirement_id
       WHERE t.project_id = ${input.projectId} AND t.scope = 'project' AND r.project_id = ${input.projectId}
@@ -100,7 +138,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
       return { attempt: null, task: null };
     }
     const token = `twa_${randomBytes(32).toString('hex')}`;
-    const [attempt] = await tx.insert(workerAttempts).values({ projectId: input.projectId, requirementId: eligibility.requirement_id, taskId: candidate.task_id, actorId: authority.actor.id, credentialId: context.credential.id, workerId: input.workerId, nodeId: input.nodeId, tokenHash: digest(token), planRevision: eligibility.plan_revision, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).returning();
+    const [attempt] = await tx.insert(workerAttempts).values({ projectId: input.projectId, requirementId: eligibility.requirement_id, taskId: candidate.task_id, actorId: authority.actor.id, credentialId: context.credential.id, workerId: input.workerId, nodeId: input.nodeId, tokenHash: digest(token), planRevision: eligibility.plan_revision, result: input.quotaId ? { quotaId: input.quotaId } : null, expiresAt: sql`clock_timestamp() + ${input.durationSeconds} * interval '1 second'` }).returning();
     const [task] = await tx.update(tasks).set({ status: 'in_progress', version: sql`${tasks.version} + 1`, updatedAt: sql`clock_timestamp()` }).where(eq(tasks.id, candidate.task_id)).returning();
     await tx.insert(taskStatusLog).values({ taskId: candidate.task_id, fromStatus: 'todo', toStatus: 'in_progress', changedBy: authority.actor.id, changedByType: authority.actor.type, reason: 'Acquired by thin worker' });
     return { attempt: publicAttempt(attempt!), task, token };
@@ -135,6 +173,88 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     return inputs;
   };
   return {
+    async checkQuota(db: Database, raw: z.input<typeof quotaCheckSchema>) {
+      const input = quotaCheckSchema.parse(raw);
+      return transact(db, async (tx, authority) => {
+        requireWorker(authority);
+        await requireResource(tx, authority, 'project', input.projectId, 'execution.run');
+        await requireResource(tx, authority, 'project', input.projectId, 'resource.write');
+        if ((await lockProject(tx, input.projectId)).workerMode !== 'thin') throw new ValidationError('Thin worker mode is not enabled');
+        return coordinateQuota(tx, authority.actor.id, input, clock());
+      });
+    },
+    async suspendQuota(db: Database, raw: z.input<typeof quotaSuspendSchema>) {
+      const input = quotaSuspendSchema.parse(raw);
+      if (input.observation.state === 'available') throw new ValidationError('Expected a blocking observation');
+      return transact(db, async (tx, authority) => {
+        requireWorker(authority);
+        const [initial] = await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId));
+        if (!initial) throw new NotFoundError('Attempt not found');
+        await requireResource(tx, authority, 'task', initial.taskId, 'execution.run');
+        await requireResource(tx, authority, 'task', initial.taskId, 'resource.write');
+        if ((await lockProject(tx, initial.projectId)).workerMode !== 'thin') throw new AuthorizationError();
+        const [req] = await tx.select().from(requirements).where(eq(requirements.id, initial.requirementId)).for('update');
+        const [task] = await tx.select().from(tasks).where(eq(tasks.id, initial.taskId)).for('update');
+        const [attempt] = await tx.select().from(workerAttempts).where(and(eq(workerAttempts.id, initial.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).for('update');
+        if (!attempt || attempt.actorId !== authority.actor.id || attempt.credentialId !== context.credential.id || attempt.workerId !== input.workerId || attempt.tokenHash !== digest(input.token)) throw new AuthorizationError();
+        if (!req || req.planRevision !== attempt.planRevision || !task || task.status !== 'in_progress' || task.requirementId !== req.id || attempt.result?.quotaId !== input.quotaId) throw new ConflictError('Attempt scope changed', 0);
+        const update = quotaUpdate(input.observation, clock());
+        const [source] = await tx.update(workerQuotaSources).set({ ...update,
+          // A terminal error can omit window details. Never display old percentages as fresh.
+          windows: update.windows,
+          retryAt: update.state === 'cooldown' && update.retryAt ? sql`greatest(${workerQuotaSources.retryAt}, ${update.retryAt.toISOString()}::timestamptz)` : update.retryAt,
+        }).where(and(eq(workerQuotaSources.id, input.quotaId), eq(workerQuotaSources.projectId, task.projectId!), eq(workerQuotaSources.actorId, authority.actor.id))).returning();
+        if (!source) throw new AuthorizationError();
+        const [delivery] = await tx.select().from(thinGitDeliveries).where(eq(thinGitDeliveries.attemptId, attempt.id)).limit(1);
+        const resumable = input.resumable && input.phase !== 'conflict' && !task.tags?.includes('worker:integration') && !delivery;
+        const result = { outcome: 'quota', quotaId: source.id, phase: input.phase, taskVersion: task.version, model: input.model, resumable, paused: !resumable,
+          summary: resumable ? 'Waiting for quota' : 'Inspect the preserved session, workspace and delivery before recovery.' };
+        const [stopped] = await tx.update(workerAttempts).set({ status: 'attention', result, completedAt: sql`clock_timestamp()`, expiresAt: sql`clock_timestamp()` })
+          .where(and(eq(workerAttempts.id, attempt.id), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).returning();
+        if (!stopped) throw new ConflictError('Attempt expired before suspension', req.planRevision);
+        return { suspended: true, resumable, retryAt: source.retryAt };
+      });
+    },
+    async quotaOverview(db: Database, projectId: string) {
+      return transact(db, async (tx, authority) => {
+        await requireResource(tx, authority, 'project', projectId);
+        const canManage = authority.actor.type === 'human' && canAccessResource(authority, { projectId }, 'project.manage');
+        const sources = await tx.select().from(workerQuotaSources).where(and(eq(workerQuotaSources.projectId, projectId), authority.actor.type === 'human' ? undefined : eq(workerQuotaSources.actorId, authority.actor.id)));
+        const waiting = await tx.select({ id: workerAttempts.id, taskId: tasks.id, title: tasks.title, nodeId: workerAttempts.nodeId, result: workerAttempts.result, requirementId: workerAttempts.requirementId })
+          .from(workerAttempts).innerJoin(tasks, eq(workerAttempts.taskId, tasks.id)).where(and(eq(workerAttempts.projectId, projectId), eq(workerAttempts.status, 'attention'), sql`${workerAttempts.result}->>'outcome' = 'quota'`, taskResourcePredicate(authority)));
+        return sources.filter(row => canManage || row.actorId === authority.actor.id || waiting.some(item => item.result?.quotaId === row.id)).map(row => ({ id: row.id, canManage, state: row.state, observedAt: row.observedAt, retryAt: row.retryAt, windows: row.windows, workerId: row.workerId,
+          pending: !!row.refreshAt || Boolean(row.probeUntil && row.probeUntil > clock()),
+          waiting: waiting.filter(item => item.result?.quotaId === row.id).map(({ result, ...item }) => ({ ...item, paused: !!result?.paused, resumable: !!result?.resumable, phase: String(result?.phase), summary: String(result?.summary) })) }));
+      });
+    },
+    async quotaAction(db: Database, raw: z.input<typeof quotaActionSchema>) {
+      const input = quotaActionSchema.parse(raw);
+      return transact(db, async (tx, authority) => {
+        if (authority.actor.type !== 'human') throw new AuthorizationError();
+        const [initial] = input.action === 'refresh' ? await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, input.quotaId)) : await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId));
+        if (!initial) throw new NotFoundError('Quota record not found');
+        await requireResource(tx, authority, 'project', initial.projectId, 'project.manage');
+        await lockProject(tx, initial.projectId);
+        if (input.action === 'refresh') {
+          const [source] = await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, initial.id)).for('update');
+          if (!source || source.refreshAt || (source.probeUntil && source.probeUntil > clock())) return { changed: false };
+          await tx.update(workerQuotaSources).set({ refreshAt: clock() }).where(eq(workerQuotaSources.id, source.id));
+        } else {
+          const [attempt] = await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId)).for('update');
+          if (attempt?.status !== 'attention' || attempt.result?.outcome !== 'quota') throw new ConflictError('Quota wait already ended', 0);
+          await requireResource(tx, authority, 'task', attempt.taskId, 'resource.write');
+          if (input.action === 'resume' && !attempt.result.resumable) throw new ConflictError('Inspect interrupted execution first', 0);
+          const stop = input.action === 'cancel' || input.action === 'takeover';
+          await tx.update(workerAttempts).set({ status: stop ? 'resolved' : 'attention', result: { ...attempt.result, paused: input.action !== 'resume', decision: input.action } }).where(eq(workerAttempts.id, attempt.id));
+          if (input.action === 'takeover') {
+            const [updated] = await tx.update(tasks).set({ assigneeType: 'human', assignee: authority.actor.id, version: sql`${tasks.version} + 1`, updatedAt: clock() }).where(and(eq(tasks.id, attempt.taskId), eq(tasks.status, 'in_progress'))).returning();
+            if (!updated) throw new ConflictError('Task changed', 0);
+          }
+        }
+        await tx.insert(activityLog).values({ entityType: 'project', entityId: initial.projectId, actorId: authority.actor.id, actorType: authority.actor.type, action: 'worker_quota_' + input.action, metadata: input });
+        return { changed: true };
+      });
+    },
     async listGitDeliveries(db: Database, projectId: string, attemptId?: string) {
       z.string().uuid().parse(projectId);
       if (attemptId) z.string().uuid().parse(attemptId);
@@ -445,7 +565,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const rows = await tx.select({ attempt: workerAttempts, taskTitle: tasks.title }).from(workerAttempts).innerJoin(tasks, eq(tasks.id, workerAttempts.taskId)).where(and(eq(workerAttempts.projectId, projectId), eq(tasks.projectId, projectId), requirementId ? eq(workerAttempts.requirementId, requirementId) : undefined, taskResourcePredicate(authority))).orderBy(sql`${workerAttempts.createdAt} DESC`).limit(100);
         return rows.map(({ attempt: row, taskTitle }) => ({ ...publicAttempt(row), taskTitle,
           canResolve: authority.actor.type === 'human' && canAccessResource(authority, { projectId }, 'project.manage'),
-          effectiveStatus: row.status === 'running' && row.expiresAt <= new Date() ? 'expired' : row.status }));
+          effectiveStatus: row.status === 'attention' && row.result?.outcome === 'quota' ? 'waiting_quota' : row.status === 'running' && row.expiresAt <= new Date() ? 'expired' : row.status }));
       });
     },
     async setMode(db: Database, raw: z.input<typeof workerModeSchema>) {
@@ -808,6 +928,8 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         }
         const [completed] = await tx.update(workerAttempts).set({ status: input.outcome === 'done' ? 'completed' : 'attention', resultKey: input.resultKey, result, completedAt: sql`clock_timestamp()` }).where(and(eq(workerAttempts.id, attempt.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).returning();
         if (!completed) throw new ConflictError('Attempt expired', requirement.planRevision);
+        if (attempt.result?.resumedFrom && input.outcome === 'attention' && !input.acceptanceDecision)
+          return { attempt: publicAttempt(completed), task };
         const nextStatus = input.outcome === 'done' ? 'done' : 'in_review';
         const [updated] = await tx.update(tasks).set({ status: nextStatus, completedAt: nextStatus === 'done' ? sql`clock_timestamp()` : null, version: sql`${tasks.version} + 1`, updatedAt: sql`clock_timestamp()` }).where(eq(tasks.id, task.id)).returning();
         await tx.insert(taskStatusLog).values({ taskId: task.id, fromStatus: 'in_progress', toStatus: nextStatus, changedBy: authority.actor.id, changedByType: authority.actor.type, reason: result.summary });
