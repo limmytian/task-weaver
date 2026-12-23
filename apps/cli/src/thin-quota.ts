@@ -3,38 +3,44 @@ import { constants } from 'node:fs'
 import { mkdir, open, realpath, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { ExecutorObservation } from '@task-weaver/contracts'
-import { request } from './client.js'
+import type { ExecutorObservation, WorkerResource } from '@task-weaver/contracts'
+import { ApiError, request } from './client.js'
 import type { CompositeWorkspace } from './repository-workspace.js'
 import type { ThinExecutor } from './thin-worker.js'
 
 export type QuotaReport = {
-  state: 'available' | 'unknown' | 'cooldown' | 'auth' | 'billing'
+  state: 'available' | 'unknown' | 'cooldown' | 'auth' | 'billing' | 'stale' | 'offline' | 'failed' | 'busy' | 'unsupported' | 'missing'
+  via?: 'native' | 'live' | 'cache' | 'gateway' | 'execution'
+  observedAt?: string
   retryAt: string | null
   windows: { minutes: number | null; remaining: number | null; resetAt: string | null }[]
 }
 
-export function quotaReport(observation: ExecutorObservation, retryAt: string | null): QuotaReport {
+export function quotaReport(observation: ExecutorObservation & { activeBucket?: string }, retryAt: string | null): QuotaReport {
   const state = observation.failure === 'auth_required' ? 'auth' : observation.failure === 'billing_blocked' ? 'billing'
     : observation.state === 'available' ? 'available' : observation.state === 'cooling_down' ? 'cooldown' : 'unknown'
-  return { state, retryAt, windows: observation.windows.map(w => ({ minutes: w.durationMinutes, remaining: w.remainingPercent, resetAt: w.resetAt })) }
+  return { state, retryAt, windows: observation.windows.filter(w => !observation.activeBucket || w.bucket === observation.activeBucket).map(w => ({ minutes: w.durationMinutes, remaining: w.remainingPercent, resetAt: w.resetAt })) }
 }
 
-type Check = { quotaId: string; state: QuotaReport['state']; retryAt: string | null; ready: boolean; checking: boolean; probe: string | null }
+type Check = { known: boolean; reason: string; live: boolean; quotaId: string; state: QuotaReport['state']; retryAt: string | null; ready: boolean; checking: boolean; probe: string | null }
 export async function sharedPreflight(input: {
-  projectId: string; workerId: string; nodeId: string; source: string; refresh?: boolean
+  projectId: string; workerId: string; nodeId: string; source: string; refresh?: boolean; alias?: string; kind?: WorkerResource['kind']; canExecute?: boolean; model?: string
 }, credential: { apiUrl: string; apiKey: string }, executor: ThinExecutor, environment: NodeJS.ProcessEnv, signal: AbortSignal) {
   const check = (report?: { probe: string; observation: QuotaReport }) => request<Check>('POST', '/api/v1/thin-workers/quota/check',
     { ...input, report }, { credential, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
   let status = await check()
   if (status.probe) {
-    const result = await executor.preflight(environment)
+    const result = await executor.preflight(environment, status.live)
     const observation = result.observation ?? { state: result.blocked ? 'cooldown' : 'available', retryAt: result.retryAt, windows: [] }
-    status = await check({ probe: status.probe, observation })
+    try {
+      status = await check({ probe: status.probe, observation })
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409) throw error
+      return { ...status, blocked: true, reason: 'Quota observation superseded. Rechecking shared state.', usage: 'unknown' as const }
+    }
   }
-  const reason = status.checking ? 'Another worker is checking quota' : status.state === 'auth' ? 'Check executor authentication'
-    : status.state === 'billing' ? 'Check provider billing' : status.retryAt ? 'Waiting for quota reset' : 'Quota reset unknown. Request a refresh in Workers.'
-  return { ...status, reason, blocked: !status.ready, usage: status.state === 'unknown' ? 'unknown' as const : 'known' as const }
+  const reason = status.reason
+  return { ...status, reason, blocked: !status.ready, usage: !status.known ? 'unknown' as const : 'known' as const }
 }
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i

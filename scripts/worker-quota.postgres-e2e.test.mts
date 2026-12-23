@@ -63,7 +63,7 @@ test('quota waits survive restart and share a single fenced check and continuati
   await service.checkQuota(db, { ...clients[winner]!, report });
   await assert.rejects(service.checkQuota(db, { ...clients[winner]!, report }));
   assert.equal((await check()).ready, true);
-  const other = { ...scope, source: 'b'.repeat(64) };
+  const other = { ...scope, workerId: randomUUID(), source: 'b'.repeat(64) };
   const isolated = await service.checkQuota(db, other);
   assert.ok(isolated.probe);
   const nextReset = '2026-12-25T00:00:00.000Z';
@@ -135,6 +135,7 @@ test('quota waits survive restart and share a single fenced check and continuati
 
   const conflict = await addTask('Interrupted conflict resolution');
   const workerId = randomUUID();
+  await service.checkQuota(db, { ...scope, workerId });
   const lane = await service.acquire(db, { projectId, workerId, nodeId: scope.nodeId, model: 'fixture', executor: 'codex', quotaId: first.quotaId });
   assert.equal(lane.task?.id, conflict.id);
   const fence = { attemptId: lane.attempt!.id, workerId, token: lane.token! };

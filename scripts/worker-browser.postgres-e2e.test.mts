@@ -77,6 +77,14 @@ test('browser inspects and resolves an expired worker with live authorization', 
   const unchanged = await db.query.workerQuotaSources.findFirst({ where: eq(workerQuotaSources.id, source!.id) });
   assert.equal(unchanged!.probe, null);
   assert.equal(unchanged!.refreshAt, null);
+  await page.getByLabel('5 hours reserve percent').fill('10');
+  await page.getByRole('button', { name: 'Save reserve' }).click();
+  await page.getByText('Reserve 10%', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Pause new work' }).click();
+  await page.getByRole('button', { name: 'Resume new work' }).waitFor();
+  assert.equal((await db.query.workerAttempts.findFirst({ where: eq(workerAttempts.id, wait.id) }))!.result?.paused, false);
+  await page.getByRole('button', { name: 'Resume new work' }).click();
+  await page.getByRole('button', { name: 'Pause new work' }).waitFor();
   await page.getByRole('button', { name: 'Pause auto-resume' }).click();
   await page.getByRole('button', { name: 'Enable auto-resume' }).waitFor();
   await page.getByRole('button', { name: 'Refresh quota' }).click();

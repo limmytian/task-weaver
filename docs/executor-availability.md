@@ -10,6 +10,8 @@ tw worker presence --project <project-id>
 tw worker attempts --project <project-id>
 ```
 
+See [Worker execution resources](worker-resources.md) for named bindings, Cockpit compatibility and reserve policies.
+
 ## Configure the quota source
 
 By default the CLI identifies a local source by the node ID and Codex home.

@@ -39,6 +39,7 @@ export function registerThinWorker(program: Command) {
     .option('--requirement <id>', 'restrict acquisition to one requirement')
     .requiredOption('--model <model>', 'Codex model')
     .option('--think <effort>', 'Codex reasoning effort', 'low')
+    .option('--resource <name>', 'use a named local worker resource binding')
     .option('--refresh-quota', 'request one fresh quota observation at startup')
     .option('--once', 'process at most one task')
     .option('--git-name <name>', 'signoff name for task Git delivery')
@@ -70,7 +71,7 @@ export function registerThinWorker(program: Command) {
       try {
         do {
           activity = { activity: 'checking' }
-          const outcome = await runThinOnce({ config, refreshQuota: options.refreshQuota, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
+          const outcome = await runThinOnce({ config, resource: options.resource, refreshQuota: options.refreshQuota, projectId: options.project, requirementId: options.requirement, model: options.model, effort: options.think, timeoutMs: timeout * 60000, signal: controller.signal, workerId, ...(options.gitName && options.gitEmail ? { gitIdentity: { name: options.gitName, email: options.gitEmail } } : {}), onPhase: async phase => { activity = { activity: phase }; await reporting; await reportPresence().catch(() => { console.warn('Worker phase update failed; current attempt lease is managed separately') }) } })
           options.refreshQuota = false
           printJson(outcome)
           activity = outcome.state === 'cooldown' || outcome.state === 'attention' ? { activity: outcome.state, reason: outcome.reason, retryAt: outcome.retryAt } : { activity: 'idle' }

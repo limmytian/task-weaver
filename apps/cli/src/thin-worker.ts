@@ -1,3 +1,5 @@
+import { gatewayQuota, gatewayScope, localQuota, startResponsesBridge } from './cockpit.js'
+import { workerResourceSchema, type WorkerResource } from '@task-weaver/contracts'
 import { fingerprint, quotaReport, readCheckpoint, saveCheckpoint, sharedPreflight, type QuotaReport } from './thin-quota.js'
 import type { CompositeWorkspace } from './repository-workspace.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -25,8 +27,8 @@ interface ThinTask { id: string; title: string; description: string | null; requ
 interface ThinLane { resumedFrom?: string; attempt: ThinAttempt | null; task: ThinTask | null; token?: string }
 export type ThinOnceOutcome = { state: 'empty' | 'completed' | 'attention' | 'cooldown'; taskId?: string; attemptId?: string; reason?: string; workspacePath?: string; retryAt?: string | null; usage?: 'known' | 'unknown' }
 export interface ThinExecutor {
-  preflight(environment: NodeJS.ProcessEnv): Promise<{ observation?: QuotaReport; blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
-  execute(input: { directOutput?: string; sessionId?: string; prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ sessionId?: string; observation?: QuotaReport; ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
+  preflight(environment: NodeJS.ProcessEnv, live?: boolean): Promise<{ observation?: QuotaReport; blocked: boolean; reason: string; retryAt: string | null; usage?: 'known' | 'unknown' }>
+  execute(input: { directOutput?: string; sessionId?: string; prompt: string; cwd: string; environment: NodeJS.ProcessEnv; model: string; effort: string; signal: AbortSignal; timeoutMs: number }): Promise<{ uncertain?: boolean; sessionId?: string; observation?: QuotaReport; ok: boolean; reason: string; quotaBlocked: boolean; retryAt?: string | null; diagnostic?: string | null; tokenUsage?: AgentUsageSummary }>
 }
 
 async function readBoundedJson(path: string, limit: number) {
@@ -47,11 +49,19 @@ async function readBoundedJson(path: string, limit: number) {
 }
 
 /** No TW credentials are sent to the executor; only the worker may publish results. */
-export function codexThinExecutor(): ThinExecutor {
+export function codexThinExecutor(resource?: WorkerResource): ThinExecutor {
   return {
-    async preflight(environment) {
+    async preflight(environment, live = false) {
+      if (resource?.kind === 'cockpit_local' && !resource.executeWithNative) {
+        const observation = await localQuota(resource, live)
+        return { observation, blocked: true, reason: 'Observation only', retryAt: observation.retryAt }
+      }
       const version = await runCommand('codex', ['--version'], { env: environment, timeoutMs: 5000, maxOutputBytes: 1024 })
-      if (!version.ok) return { blocked: true, reason: 'Codex is unavailable', retryAt: null }
+      if (!version.ok) return { observation: { state: 'missing', windows: [], retryAt: null }, blocked: true, reason: 'Codex is unavailable', retryAt: null }
+      if (resource && resource.kind !== 'native') {
+        const observation = resource.kind === 'cockpit_local' ? await localQuota(resource, live) : await gatewayQuota(resource)
+        return { observation, blocked: observation.state !== 'available', reason: observation.state, retryAt: observation.retryAt, usage: observation.windows.length ? 'known' : 'unknown' }
+      }
       const observation = await queryCodexQuota(createHash('sha256').update(environment.CODEX_HOME ?? 'codex').digest('hex'), environment)
       return { observation: quotaReport(observation, observation.resetAt), blocked: observation.state !== 'available', reason: observation.reason, retryAt: observation.resetAt, usage: observation.state === 'unknown' ? 'unknown' : 'known' }
     },
@@ -66,14 +76,22 @@ export function codexThinExecutor(): ThinExecutor {
       const resumePrompt = input.directOutput
         ? 'Continue the original text-only task from this session. Return the final answer directly. Do not modify files or repeat completed actions.'
         : 'Continue the interrupted task from the preserved session and workspace. Verify existing progress before continuing. Do not repeat completed actions.'
-      const args = ['exec', '--sandbox', input.directOutput ? 'read-only' : 'workspace-write', ...(input.directOutput ? ['--output-last-message', input.directOutput] : []), '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, ...(input.sessionId ? ['resume', input.sessionId, resumePrompt] : [input.prompt])]
-      const result = await runCommand('codex', args, { cwd: input.cwd, env: input.environment, signal, timeoutMs: input.timeoutMs, maxOutputBytes: 0, onStdout: chunk => { collector.push('stdout', chunk); diagnostic.push(chunk); tokenUsage.push(chunk) }, onStderr: chunk => collector.push('stderr', chunk) })
+      const bridge = resource?.kind === 'cockpit_api' ? await startResponsesBridge(resource, signal) : undefined
+      const args = ['exec', ...(bridge?.args ?? []), '--sandbox', input.directOutput ? 'read-only' : 'workspace-write', ...(input.directOutput ? ['--output-last-message', input.directOutput] : []), '--skip-git-repo-check', '--json', '--color', 'never', '-C', input.cwd, '--model', input.model, '-c', `model_reasoning_effort="${input.effort}"`, ...(input.sessionId ? ['resume', input.sessionId, resumePrompt] : [input.prompt])]
+      const result = await runCommand('codex', args, { cwd: input.cwd, env: input.environment, signal, timeoutMs: input.timeoutMs, maxOutputBytes: 0, onStdout: chunk => { collector.push('stdout', chunk); diagnostic.push(chunk); tokenUsage.push(chunk) }, onStderr: chunk => collector.push('stderr', chunk) }).finally(() => bridge?.close())
+      if (bridge?.failure) {
+        const observation = bridge.failure
+        // A started stream may have run tools. Never replay it on a fresh lease.
+        return { ok: false, quotaBlocked: true, observation, retryAt: observation.retryAt, uncertain: bridge.streamed || observation.state === 'offline',
+          sessionId: bridge.streamed ? undefined : tokenUsage.sessionId, reason: 'Cockpit request interrupted. Inspect the attempt before retrying.', tokenUsage: tokenUsage.finish(false) }
+      }
       const observation = collector.finish()
       if (input.sessionId && tokenUsage.sessionId !== input.sessionId && !observation)
         return { ok: false, quotaBlocked: false, reason: 'Original Codex session could not be verified. Inspect the preserved workspace.' }
       let statusObservation = observation
       let retryAt = observation && quotaDeadline(observation)
-      if (observation?.state === 'cooling_down' && !retryAt && !input.signal.aborted) {
+      if (resource?.kind === 'cockpit_api' && observation) return { ok: false, quotaBlocked: false, reason: 'Unverified gateway failure. Inspect the attempt before retrying.' }
+      if (observation?.state === 'cooling_down' && !retryAt && !input.signal.aborted && (!resource || resource.kind === 'native')) {
         const status = await queryCodexQuota(observation.profileId, input.environment)
         retryAt = quotaDeadline(status)
         if (status.state === 'cooling_down' || status.state === 'action_required') statusObservation = status
@@ -85,14 +103,21 @@ export function codexThinExecutor(): ThinExecutor {
 
 export type ThinWorkerPhase = 'preflight' | 'acquiring' | 'preparing' | 'executing' | 'publishing'
 
-export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; quotaSource?: string; refreshQuota?: boolean; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
+export async function runThinOnce(options: { config: Config; projectId: string; requirementId?: string; model: string; effort: string; timeoutMs: number; executor?: ThinExecutor; resource?: string; quotaSource?: string; refreshQuota?: boolean; signal?: AbortSignal; workerId?: string; heartbeatIntervalMs?: number; gitIdentity?: { name: string; email: string }; onPhase?: (phase: ThinWorkerPhase) => Promise<void> }): Promise<ThinOnceOutcome> {
   if (!options.config.apiKey || !options.config.nodeId) throw new Error('Thin worker requires an API key and node identity')
   const credential = { apiUrl: options.config.apiUrl, apiKey: options.config.apiKey }
   const workerId = options.workerId ?? randomUUID()
+  const resource = options.resource === undefined ? undefined : workerResourceSchema.safeParse(options.config.workerResources?.[options.resource])
+  if (resource && !resource.success) throw new Error('Unknown or invalid worker resource configuration')
+  const selected = resource?.data
+  if (selected?.kind === 'cockpit_api' && selected.model !== options.model) throw new Error('Model does not match the selected Cockpit binding')
+  const gateway = selected?.kind === 'cockpit_api' ? gatewayScope(selected) : undefined
+  const isolated = gateway ? join(homedir(), '.task-weaver', 'gateway-homes', gateway.source) : undefined
+  if (isolated) await mkdir(isolated, { recursive: true, mode: 0o700 })
   const childRoot = await mkdtemp(join(tmpdir(), 'tw-thin-executor-'))
   const home = join(childRoot, 'home'); await mkdir(home, { mode: 0o700 })
-  const environment = buildAiEnvironment(process.env, { HOME: home, XDG_CONFIG_HOME: join(childRoot, 'config'), XDG_DATA_HOME: join(childRoot, 'data'), CODEX_HOME: process.env.TW_CODEX_HOME ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'), TW_CONFIG_DIR: join(childRoot, 'tw'), CI: '1', NO_COLOR: '1', TERM: 'xterm-256color' })
-  const executor = options.executor ?? codexThinExecutor()
+  const environment = buildAiEnvironment(process.env, { HOME: home, XDG_CONFIG_HOME: join(childRoot, 'config'), XDG_DATA_HOME: join(childRoot, 'data'), CODEX_HOME: isolated ?? process.env.TW_CODEX_HOME ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'), TW_CONFIG_DIR: join(childRoot, 'tw'), CI: '1', NO_COLOR: '1', TERM: 'xterm-256color' })
+  const executor = options.executor ?? codexThinExecutor(selected)
   const controller = new AbortController()
   const abort = () => controller.abort(options.signal?.reason)
   if (options.signal?.aborted) abort(); else options.signal?.addEventListener('abort', abort, { once: true })
@@ -103,10 +128,11 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
     const codexHome = environment.CODEX_HOME ?? ''
     let quotaId: string | undefined
     let usage: 'known' | 'unknown'
-    if (!options.executor || options.quotaSource) {
-      const binding = options.quotaSource ?? process.env.TW_QUOTA_SOURCE
-      const source = fingerprint(binding ? ['shared', binding] : ['local', options.config.nodeId, codexHome])
-      const status = await sharedPreflight({ projectId: options.projectId, workerId, nodeId: options.config.nodeId, source, refresh: options.refreshQuota }, credential, executor, environment, controller.signal)
+    if (!options.executor || options.quotaSource || selected) {
+      const binding = selected && selected.kind !== 'cockpit_api' ? selected.source : options.quotaSource ?? process.env.TW_QUOTA_SOURCE
+      const source = gateway?.source ?? fingerprint(selected?.kind === 'cockpit_local' ? ['cockpit_local', binding] : binding ? ['shared', binding] : ['local', options.config.nodeId, codexHome])
+      const status = await sharedPreflight({ projectId: options.projectId, workerId, nodeId: options.config.nodeId, source, refresh: options.refreshQuota,
+        kind: selected?.kind, alias: selected?.alias, model: options.model, canExecute: selected?.kind !== 'cockpit_local' || selected.executeWithNative }, credential, executor, environment, controller.signal)
       if (status.blocked) return { state: 'cooldown', reason: status.reason, retryAt: status.retryAt, usage: status.usage }
       quotaId = status.quotaId
       usage = status.usage
@@ -148,7 +174,7 @@ export async function runThinOnce(options: { config: Config; projectId: string; 
         blockedExecution = { reason: result.reason, retryAt }
         if (quotaId) {
           let resumable = false
-          const sessionId = result.sessionId ?? input.sessionId
+          const sessionId = result.uncertain ? undefined : result.sessionId ?? input.sessionId
           if (sessionId && (checkpointWorkspace || input.directOutput) && phase !== 'conflict') {
             try { await saveCheckpoint(attempt.id, { sessionId, workspace: checkpointWorkspace ?? null, scope, inputs }); resumable = true }
             catch { /* Keep the task reserved for human inspection. */ }

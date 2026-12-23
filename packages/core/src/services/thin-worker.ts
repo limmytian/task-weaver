@@ -1,6 +1,6 @@
 import { workerQuotaSources } from '@task-weaver/db';
 import { quotaActionSchema, quotaCheckSchema, quotaSuspendSchema } from '@task-weaver/contracts';
-import { coordinateQuota, quotaReady, quotaUpdate } from './worker-quota';
+import { coordinateQuota, quotaDecision, quotaReady, quotaUpdate } from './worker-quota';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -81,7 +81,11 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
     if (running) throw new ConflictError('Worker already has an unresolved attempt', 0);
 
     const checks = acquisitionChecks(authority.actor.id, input.model);
-    if (input.quotaId) {
+    const [binding] = await tx.select().from(thinWorkers).where(eq(thinWorkers.id, input.workerId));
+    if (binding?.quotaId || input.quotaId) {
+      if (!binding || !input.quotaId || binding.quotaId !== input.quotaId || !binding.canExecute || binding.stoppedAt
+        || binding.credentialId !== context.credential.id || binding.nodeId !== input.nodeId || binding.actorId !== authority.actor.id
+        || (binding.model && binding.model !== input.model)) return { attempt: null, task: null };
       const [source] = await tx.select().from(workerQuotaSources).where(and(eq(workerQuotaSources.id, input.quotaId), eq(workerQuotaSources.projectId, input.projectId), eq(workerQuotaSources.actorId, authority.actor.id))).for('update');
       if (!source || !quotaReady(source, clock())) return { attempt: null, task: null };
       const waits = await tx.select().from(workerAttempts).where(and(
@@ -180,7 +184,7 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         await requireResource(tx, authority, 'project', input.projectId, 'execution.run');
         await requireResource(tx, authority, 'project', input.projectId, 'resource.write');
         if ((await lockProject(tx, input.projectId)).workerMode !== 'thin') throw new ValidationError('Thin worker mode is not enabled');
-        return coordinateQuota(tx, authority.actor.id, input, clock());
+        return coordinateQuota(tx, authority.actor.id, context.credential.id, input, clock());
       });
     },
     async suspendQuota(db: Database, raw: z.input<typeof quotaSuspendSchema>) {
@@ -198,7 +202,8 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const [attempt] = await tx.select().from(workerAttempts).where(and(eq(workerAttempts.id, initial.id), eq(workerAttempts.status, 'running'), sql`${workerAttempts.expiresAt} > clock_timestamp()`)).for('update');
         if (!attempt || attempt.actorId !== authority.actor.id || attempt.credentialId !== context.credential.id || attempt.workerId !== input.workerId || attempt.tokenHash !== digest(input.token)) throw new AuthorizationError();
         if (!req || req.planRevision !== attempt.planRevision || !task || task.status !== 'in_progress' || task.requirementId !== req.id || attempt.result?.quotaId !== input.quotaId) throw new ConflictError('Attempt scope changed', 0);
-        const update = quotaUpdate(input.observation, clock());
+        const [prior] = await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, input.quotaId)).for('update');
+        const update = quotaUpdate({ ...input.observation, via: 'execution' }, clock(), prior);
         const [source] = await tx.update(workerQuotaSources).set({ ...update,
           // A terminal error can omit window details. Never display old percentages as fresh.
           windows: update.windows,
@@ -222,7 +227,17 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
         const sources = await tx.select().from(workerQuotaSources).where(and(eq(workerQuotaSources.projectId, projectId), authority.actor.type === 'human' ? undefined : eq(workerQuotaSources.actorId, authority.actor.id)));
         const waiting = await tx.select({ id: workerAttempts.id, taskId: tasks.id, title: tasks.title, nodeId: workerAttempts.nodeId, result: workerAttempts.result, requirementId: workerAttempts.requirementId })
           .from(workerAttempts).innerJoin(tasks, eq(workerAttempts.taskId, tasks.id)).where(and(eq(workerAttempts.projectId, projectId), eq(workerAttempts.status, 'attention'), sql`${workerAttempts.result}->>'outcome' = 'quota'`, taskResourcePredicate(authority)));
-        return sources.filter(row => canManage || row.actorId === authority.actor.id || waiting.some(item => item.result?.quotaId === row.id)).map(row => ({ id: row.id, canManage, state: row.state, observedAt: row.observedAt, retryAt: row.retryAt, windows: row.windows, workerId: row.workerId,
+        const workers = await tx.select().from(thinWorkers).where(eq(thinWorkers.projectId, projectId)).orderBy(desc(thinWorkers.heartbeatAt));
+        const active = await tx.select({ taskId: tasks.id, title: tasks.title, workerId: workerAttempts.workerId, requirementId: tasks.requirementId })
+          .from(workerAttempts).innerJoin(tasks, eq(workerAttempts.taskId, tasks.id)).where(and(eq(workerAttempts.projectId, projectId), eq(workerAttempts.status, 'running'), taskResourcePredicate(authority)));
+        return sources.filter(row => canManage || row.actorId === authority.actor.id || waiting.some(item => item.result?.quotaId === row.id)).map(row => ({
+          id: row.id, canManage, kind: row.kind, alias: row.alias, model: row.model, paused: row.paused, reserves: row.reserves,
+          ...quotaDecision(row, clock()), history: canManage || row.actorId === authority.actor.id ? row.history : [],
+          bindings: workers.filter(worker => worker.quotaId === row.id && worker.actorId === row.actorId && (canManage || worker.actorId === authority.actor.id))
+            .slice(0, 100).map(worker => ({ id: worker.id, nodeId: worker.nodeId, model: worker.model, canExecute: worker.canExecute,
+              online: !worker.stoppedAt && clock().getTime() - worker.heartbeatAt.getTime() <= 90000,
+              tasks: active.filter(task => task.workerId === worker.id) })),
+          state: row.state, observedAt: row.observedAt, checkedAt: row.checkedAt, windows: row.windows, workerId: row.workerId,
           pending: !!row.refreshAt || Boolean(row.probeUntil && row.probeUntil > clock()),
           waiting: waiting.filter(item => item.result?.quotaId === row.id).map(({ result, ...item }) => ({ ...item, paused: !!result?.paused, resumable: !!result?.resumable, phase: String(result?.phase), summary: String(result?.summary) })) }));
       });
@@ -231,14 +246,28 @@ export function createThinWorkerService(context: VerifiedRequestContext, options
       const input = quotaActionSchema.parse(raw);
       return transact(db, async (tx, authority) => {
         if (authority.actor.type !== 'human') throw new AuthorizationError();
-        const [initial] = input.action === 'refresh' ? await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, input.quotaId)) : await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId));
+        const [initial] = 'quotaId' in input ? await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, input.quotaId)) : await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId));
         if (!initial) throw new NotFoundError('Quota record not found');
         await requireResource(tx, authority, 'project', initial.projectId, 'project.manage');
         await lockProject(tx, initial.projectId);
-        if (input.action === 'refresh') {
+        if ('quotaId' in input) {
           const [source] = await tx.select().from(workerQuotaSources).where(eq(workerQuotaSources.id, initial.id)).for('update');
-          if (!source || source.refreshAt || (source.probeUntil && source.probeUntil > clock())) return { changed: false };
-          await tx.update(workerQuotaSources).set({ refreshAt: clock() }).where(eq(workerQuotaSources.id, source.id));
+          if (!source) throw new NotFoundError('Quota source not found');
+          if (input.action === 'refresh') {
+            if (source.refreshAt || (source.probeUntil && source.probeUntil > clock())) return { changed: false };
+            await tx.update(workerQuotaSources).set({ refreshAt: clock() }).where(eq(workerQuotaSources.id, source.id));
+          } else if (input.action === 'setPaused') {
+            await tx.update(workerQuotaSources).set({ paused: input.paused }).where(eq(workerQuotaSources.id, source.id));
+          } else {
+            const reserves = { ...source.reserves };
+            if (input.percent === null) delete reserves[input.minutes];
+            else {
+              if (source.kind === 'cockpit_api' || !source.windows.some(w => w.minutes === input.minutes && w.remaining !== null))
+                throw new ValidationError('A verified allowance window is required');
+              reserves[input.minutes] = input.percent;
+            }
+            await tx.update(workerQuotaSources).set({ reserves }).where(eq(workerQuotaSources.id, source.id));
+          }
         } else {
           const [attempt] = await tx.select().from(workerAttempts).where(eq(workerAttempts.id, input.attemptId)).for('update');
           if (attempt?.status !== 'attention' || attempt.result?.outcome !== 'quota') throw new ConflictError('Quota wait already ended', 0);

@@ -28,8 +28,20 @@ export const workerReleaseSchema = workerFenceSchema.extend({ resultKey: z.strin
 export const workerResolveSchema = z.object({ attemptId: z.string().uuid(), disposition: z.enum(['retry', 'review']), reason: z.string().trim().min(10).max(2000), retrySafe: z.boolean().default(false) }).strict().refine(value => value.disposition !== 'retry' || value.retrySafe, 'Explicit retry safety assessment is required');
 export const workerResultSchema = workerFenceSchema.extend({ resultKey: z.string().uuid(), outcome: z.enum(['done', 'attention']), summary: z.string().trim().min(1).max(4000), outputId: z.string().uuid().optional(), acceptanceDecision: z.enum(['accept', 'changes_requested']).optional() }).strict().refine(value => value.outcome !== 'done' || value.outputId, 'A verified output is required').refine(value => value.acceptanceDecision !== 'changes_requested' || value.outcome === 'attention', 'Requested changes require review');
 
+const resourceAlias = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,63}$/);
+export const workerResourceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('native'), alias: resourceAlias, source: resourceAlias }).strict(),
+  z.object({ kind: z.literal('cockpit_local'), alias: resourceAlias, source: resourceAlias, accountId: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,199}$/),
+    executable: z.string().min(1).optional(), executeWithNative: z.boolean().default(false) }).strict(),
+  z.object({ kind: z.literal('cockpit_api'), alias: resourceAlias, pool: resourceAlias, model: workerAcquireSchema.shape.model,
+    endpoint: z.string().url(), keyEnv: z.string().regex(/^TW_COCKPIT_KEY_[A-Z0-9_]+$/) }).strict(),
+]);
+export type WorkerResource = z.output<typeof workerResourceSchema>;
+
 export const quotaObservationSchema = z.object({
-  state: z.enum(['available', 'unknown', 'cooldown', 'auth', 'billing']),
+  state: z.enum(['available', 'unknown', 'cooldown', 'auth', 'billing', 'stale', 'offline', 'failed', 'busy', 'unsupported', 'missing']),
+  observedAt: z.string().datetime().optional(),
+  via: z.enum(['native', 'cache', 'live', 'gateway', 'execution']).optional(),
   retryAt: z.string().datetime().nullable(),
   windows: z.array(z.object({
     minutes: z.number().int().positive().nullable(), remaining: z.number().min(0).max(100).nullable(),
@@ -37,6 +49,9 @@ export const quotaObservationSchema = z.object({
   }).strict()).max(64).default([]),
 }).strict();
 export const quotaCheckSchema = workerPresenceSchema.pick({ projectId: true, workerId: true, nodeId: true }).extend({
+  kind: z.enum(['native', 'cockpit_local', 'cockpit_api']).default('native'),
+  alias: resourceAlias.optional(), model: workerAcquireSchema.shape.model.optional(),
+  canExecute: z.boolean().optional(),
   source: z.string().regex(/^[a-f0-9]{64}$/), refresh: z.boolean().optional(),
   report: z.object({ probe: z.string().uuid(), observation: quotaObservationSchema }).strict().optional(),
 }).strict();
@@ -46,6 +61,8 @@ export const quotaSuspendSchema = workerFenceSchema.extend({
   model: workerAcquireSchema.shape.model,
 }).strict();
 export const quotaActionSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('reserve'), quotaId: z.string().uuid(), minutes: z.number().int().positive(), percent: z.number().min(0).max(100).nullable() }).strict(),
+  z.object({ action: z.literal('setPaused'), quotaId: z.string().uuid(), paused: z.boolean() }).strict(),
   z.object({ action: z.literal('refresh'), quotaId: z.string().uuid() }).strict(),
   z.object({ action: z.enum(['pause', 'resume', 'takeover', 'cancel']), attemptId: z.string().uuid() }).strict(),
 ]);

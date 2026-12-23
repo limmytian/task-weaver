@@ -99,7 +99,7 @@ export class ExecutorSignalCollector {
   finish() { for (const stream of ['stdout','stderr'] as const) { this.consume(stream, this.decoders[stream].end()); this.line(stream,this.buffers[stream].trim()) }; return this.observation }
 }
 
-export function parseCodexQuota(result: any, profileId: string, now = new Date()): ExecutorObservation {
+export function parseCodexQuota(result: any, profileId: string, now = new Date()): ExecutorObservation & { activeBucket: string } {
   const windows: ExecutorObservation['windows'] = []
   const buckets = { ...(result.rateLimitsByLimitId ?? {}) }
   if (result.rateLimits) buckets[result.rateLimits.limitId ?? 'codex'] ??= result.rateLimits
@@ -118,7 +118,7 @@ export function parseCodexQuota(result: any, profileId: string, now = new Date()
   const applicable = windows.filter(w => w.bucket === active)
   const exhausted = applicable.filter(w => w.usedPercent === 100 && (!w.resetAt || Date.parse(w.resetAt) > now.getTime()))
   return { ...failureObservation('codex',profileId,'unknown_failure','status_query',now),
-    source:'status_query', confidence:'high', authenticationMode:'subscription', failure: exhausted.length ? 'quota_exhausted' : null,
+    activeBucket: active, source:'status_query', confidence:'high', authenticationMode:'subscription', failure: exhausted.length ? 'quota_exhausted' : null,
     state: exhausted.length ? 'cooling_down' : applicable.length && applicable.every(w=>w.usedPercent !== null && (!w.resetAt || Date.parse(w.resetAt) > now.getTime())) ? 'available' : 'unknown',
     resetAt: exhausted.length && exhausted.every(w=>w.resetAt) ? exhausted.map(w=>w.resetAt!).sort().at(-1)! : null,
     reason: exhausted.length ? reasons.quota_exhausted : applicable.length ? 'Provider quota windows reported.' : windows.length ? 'Applicable quota bucket is unknown.' : 'Provider returned no quota windows.', windows }

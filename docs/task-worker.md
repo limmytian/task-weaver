@@ -67,3 +67,5 @@ remain outside that denominator. Inspect process reports and coverage before
 drawing conclusions; no money or inferred productivity gain is reported.
 
 See [the maintained Chinese guide](task-worker.zh-CN.md).
+
+See [Worker execution resources](worker-resources.md) for shared quota, reserves and Cockpit bindings.

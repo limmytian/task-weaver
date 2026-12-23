@@ -743,6 +743,13 @@
       "when": 1793761564120,
       "tag": "0105_worker_quota_sources",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1793761564121,
+      "tag": "0106_worker_resource_policy",
+      "breakpoints": true
     }
   ]
 }

@@ -4,6 +4,7 @@ import { join } from 'path'
 import { randomUUID } from 'crypto'
 
 export interface Config {
+  workerResources?: Record<string, import('@task-weaver/contracts').WorkerResource>
   apiUrl: string
   apiKey?: string
   clientId?: string
@@ -78,6 +79,7 @@ export function loadConfig(): Config {
     clientId,
     nodeId,
     actorId: fileConfig.actorId,
+    ...(fileConfig.workerResources ? { workerResources: fileConfig.workerResources } : {}),
     daemonInstanceIds: fileConfig.daemonInstanceIds,
     repositoryCredentialProfiles: fileConfig.repositoryCredentialProfiles,
     ...(fileConfig.executorProfiles ? { executorProfiles: fileConfig.executorProfiles } : {}),
