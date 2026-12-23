@@ -48,7 +48,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CreateTaskDialog } from "@/components/create-task-dialog";
 import { CreateRequirementDialog } from "@/components/create-requirement-dialog";
 import { DeferredTaskDetailSheet as TaskDetailSheet } from "@/components/deferred-task-detail-sheet";
-import { ConfirmDialog } from "@/components/confirm-dialog";
+import { ProjectStatusAction, RequirementProgress } from "@/components/progress-controls";
 import { KanbanBoard } from "@/components/kanban-board";
 import { AssistantDialog } from "@/components/assistant-dialog";
 import { ProjectWorkspaceLinks, WorkspaceBreadcrumbs } from "@/components/project-navigation";
@@ -86,11 +86,13 @@ const reqStatusLabels: Record<string, string> = {
 };
 
 export default function ProjectDetailPage({
-  params,
+  params, searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ tab?: string }>;
 }) {
   const { id } = use(params);
+  const { tab } = use(searchParams);
   const router = useRouter();
   const [reqDialogOpen, setReqDialogOpen] = useState(false);
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
@@ -196,7 +198,7 @@ export default function ProjectDetailPage({
 
       {project.status === "archived" && <p role="status" className="border-b bg-muted px-4 py-2 text-sm text-muted-foreground">Archived project: read-only access. Tasks, requirements and documents are retained.</p>}
       <div className="min-w-0 flex-1 overflow-hidden p-3 sm:p-4 md:p-6">
-        <Tabs defaultValue="board">
+        <Tabs defaultValue={tab === "workers" ? "workers" : "board"}>
           <TabsList className="scrollbar-none h-10 max-w-full flex-nowrap justify-start overflow-x-auto">
             <TabsTrigger value="board">
               <LayoutGrid aria-hidden="true" className="mr-1 h-3.5 w-3.5" />
@@ -495,9 +497,9 @@ function RequirementsTab({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                   <p className="min-w-0 basis-full truncate font-medium sm:basis-auto">{req.title}</p>
-                  <Badge variant={reqStatusColors[req.status] ?? "secondary"} className="shrink-0 text-[10px]">
+                  {!readOnly ? <RequirementProgress id={req.id} title={req.title} status={req.status} /> : <Badge variant={reqStatusColors[req.status] ?? "secondary"} className="shrink-0 text-[10px]">
                     {reqStatusLabels[req.status] ?? req.status}
-                  </Badge>
+                  </Badge>}
                   <Badge variant="outline" className="shrink-0 text-[10px]">
                     {req.priority}
                   </Badge>
@@ -737,14 +739,13 @@ function ProjectSettings({
     id: string;
     name: string;
     description: string | null;
-    status: string;
+    status: "active" | "archived";
     defaultWorkflow?: unknown;
   };
 }) {
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description ?? "");
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  const router = useRouter();
+
   const utils = trpc.useUtils();
   const permissions = trpc.auth.permissions.useQuery();
   const canManage = permissions.data?.grants.some(grant => grant.scope === "project" && grant.projectId === project.id && grant.permissions.includes("project.manage"));
@@ -754,16 +755,6 @@ function ProjectSettings({
       utils.project.get.invalidate({ id: project.id });
       utils.project.list.invalidate();
     },
-  });
-
-  const deleteProject = trpc.project.delete.useMutation({
-    onSuccess: () => {
-      utils.project.list.invalidate();
-      utils.project.pinned.invalidate();
-      router.push("/projects");
-      toast.success("Project archived");
-    },
-    onError: (err) => toast.error("Failed to delete project", { description: err.message }),
   });
 
   const handleSave = () => {
@@ -776,14 +767,10 @@ function ProjectSettings({
     });
   };
 
-  const handleStatusChange = (status: string) => {
-    updateProject.mutate({
-      id: project.id,
-      data: { status: status as "active" | "archived" },
-    });
-  };
-
-  if (project.status === "archived") return <p className="text-sm text-muted-foreground">Archived project settings are read-only.</p>;
+  if (project.status === "archived") return <div className="space-y-3">
+    <p className="text-sm text-muted-foreground">Archived project settings are read-only. Restoring allows eligible work to resume.</p>
+    <ProjectStatusAction {...project} />
+  </div>;
   if (!canManage) return <ProjectMembers projectId={project.id} />;
 
   return (
@@ -814,21 +801,6 @@ function ProjectSettings({
               rows={3}
             />
           </div>
-          <div>
-            <label className="mb-1.5 block text-sm font-medium">Status</label>
-            <Select
-              value={project.status}
-              onValueChange={handleStatusChange}
-            >
-              <SelectTrigger className="w-48">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="active">Active</SelectItem>
-                <SelectItem value="archived">Archived</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
           <Button
             onClick={handleSave}
             disabled={updateProject.isPending || !name.trim()}
@@ -841,35 +813,7 @@ function ProjectSettings({
 
       <ProjectWorkflowSettings projectId={project.id} defaultWorkflow={project.defaultWorkflow} />
 
-      <Card className="border-destructive/30">
-        <CardHeader>
-          <CardTitle className="text-base text-destructive">
-            Danger Zone
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <p className="mb-3 text-sm text-muted-foreground">
-            Archive this project and restrict active access. Requirements, tasks and documents are retained.
-          </p>
-          <Button
-            variant="destructive"
-            onClick={() => setDeleteConfirmOpen(true)}
-            disabled={deleteProject.isPending}
-          >
-            {deleteProject.isPending ? "Archiving..." : "Archive Project"}
-          </Button>
-        </CardContent>
-      </Card>
-
-      <ConfirmDialog
-        open={deleteConfirmOpen}
-        onOpenChange={setDeleteConfirmOpen}
-        title="Archive Project"
-        description={`Archive "${project.name}" and restrict active project access? Project content is retained.`}
-        confirmLabel="Archive"
-        destructive
-        onConfirm={() => deleteProject.mutate({ id: project.id })}
-      />
+      <ProjectStatusAction {...project} />
     </div>
   );
 }

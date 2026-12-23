@@ -73,7 +73,7 @@ export const taskRouter = router({
         input.id,
         input.status,
         ctx.actor,
-        input.reason,
+        input.reason, false, undefined, input.expectedVersion,
       );
     }),
 

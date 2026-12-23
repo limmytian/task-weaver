@@ -5,7 +5,7 @@ export { buildCapabilityBootstrap, readCapabilityBootstrap } from "./bootstrap";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
-  APPLICATION_VERSION, AuthenticationError, AuthorizationError, NotFoundError, ValidationError, ConflictError, ClaimConflictError, DependencyConflictError,
+  ProgressConflictError, APPLICATION_VERSION, AuthenticationError, AuthorizationError, NotFoundError, ValidationError, ConflictError, ClaimConflictError, DependencyConflictError,
   mcpServerCatalog, mcpServerReadTools, isMcpServerToolAllowed, parseMcpServerArguments,
   MCP_SERVER_LIMITS, type McpServerToolName, type McpServerToolError,
 } from "@task-weaver/contracts";
@@ -39,6 +39,7 @@ function publicFailure(error: unknown): McpServerToolError {
   if (error instanceof AuthenticationError) return failure("unauthenticated", "Authentication required.");
   if (error instanceof AuthorizationError) return failure("forbidden", "Access denied.");
   if (error instanceof NotFoundError) return failure("not_found", "Resource not found.");
+  if (error instanceof ProgressConflictError) return failure(error.code, error.message);
   if (error instanceof ConflictError) return failure("version_conflict", "Read the current version before updating.");
   if (error instanceof ClaimConflictError) return failure("claim_conflict", "The task is claimed by another participant.");
   if (error instanceof DependencyConflictError) return failure("dependency_conflict", "Blocking dependencies must be completed first.");
@@ -105,7 +106,7 @@ export function createTaskWeaverMcpServer(call: ReturnType<typeof createMcpToolC
     .map(tool => {
       const readOnly = (mcpServerReadTools as readonly string[]).includes(tool.name);
       const destructive = /_(update|remove|status|forget)$/.test(tool.name);
-      return { _meta: { available: true, stableId: tool.name, source: "task-weaver", requiredPermissions: tool.name === "tw_usage_summary" ? ["resource.read", "audit.read"] : tool.name === "tw_skills_run" ? ["resource.read", "resource.write", "mcp.invoke"] : (tool.name === "tw_skill_runtimes_list" || tool.name.startsWith("tw_mcp_")) ? ["resource.read", "mcp.invoke"] : [readOnly ? "resource.read" : "resource.write"], targetAuthorization: "Every target is checked against current credential scope on each call." }, name: tool.name, description: tool.description, inputSchema: inputJsonSchema(tool.schema) as { type: "object" },
+      return { _meta: { available: true, stableId: tool.name, source: "task-weaver", requiredPermissions: tool.name === "tw_projects_status" ? ["resource.read", "project.manage"] : tool.name === "tw_usage_summary" ? ["resource.read", "audit.read"] : tool.name === "tw_skills_run" ? ["resource.read", "resource.write", "mcp.invoke"] : (tool.name === "tw_skill_runtimes_list" || tool.name.startsWith("tw_mcp_")) ? ["resource.read", "mcp.invoke"] : [readOnly ? "resource.read" : "resource.write"], targetAuthorization: "Every target is checked against current credential scope on each call." }, name: tool.name, description: tool.description, inputSchema: inputJsonSchema(tool.schema) as { type: "object" },
         annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly && destructive, idempotentHint: readOnly, openWorldHint: true } };
     }) };
   });

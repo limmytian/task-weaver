@@ -1,3 +1,4 @@
+import { ProgressConflictError } from "@task-weaver/contracts";
 import { ZodError } from "zod";
 import type { Database } from "@task-weaver/db";
 import {
@@ -102,6 +103,7 @@ export function authenticationFailure(error: unknown) {
       error: "Resource not found",
       code: "not_found",
     };
+  if (error instanceof ProgressConflictError) return { status: 409 as const, code: error.code, error: error.message };
   if (error instanceof ConflictError)
     return {
       status: 409 as const,

@@ -44,8 +44,8 @@ test("workflow REST stages, delivery delegations and explicit artifact locality 
   assert.notEqual((await json(await api(`/requirements/${auto.id}`))).status, "done");
   await json(await api(`/tasks/${autoTasks[1].id}/status`, "PATCH", { status: "cancelled" }));
   const autoDone = await json(await api(`/requirements/${auto.id}`));
-  assert.equal(autoDone.status, "done");
-  assert.equal(autoDone.workflowState.acceptance, "skipped");
+  assert.equal(autoDone.status, "approved");
+  assert.equal(autoDone.workflowState.acceptance, "pending");
   await json(await api(`/tasks/${autoTasks[0].id}/status`, "PATCH", { status: "done" }));
   assert.equal((await json(await api(`/requirements/${auto.id}`))).workflowStateRevision, autoDone.workflowStateRevision);
   const draft = await create({ status: "draft" });
@@ -57,7 +57,8 @@ test("workflow REST stages, delivery delegations and explicit artifact locality 
   const gatedTask = await json(await api(`/projects/${fixture.project.id}/tasks`, "POST", { requirementId: gated.id, title: "Needs human review" }), 201);
   await json(await api(`/tasks/${gatedTask.id}/status`, "PATCH", { status: "done" }));
   const gatedState = await json(await api(`/requirements/${gated.id}`));
-  assert.equal(gatedState.status, "in_review");
+  assert.equal(gatedState.status, "approved");
+  assert.equal((await json(await advance(gated.id, { stage: "delivery", expectedRevision: gatedState.workflowStateRevision }))).status, "in_review");
   assert.equal(gatedState.workflowState.acceptance, "pending");
   assert.equal(gatedState.workflowState.integration, "pending");
 

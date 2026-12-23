@@ -12,6 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { TaskProgress } from "./progress-controls";
 import { TaskDetailSheet } from "./task-detail-sheet";
 import { RepositoryChips } from "./repository-links";
 
@@ -31,14 +32,6 @@ const priorityOptions = [
   { value: "high", label: "High" },
   { value: "urgent", label: "Urgent" },
 ];
-
-const statusColors: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
-  todo: "secondary",
-  in_progress: "default",
-  in_review: "default",
-  done: "outline",
-  cancelled: "destructive",
-};
 
 const priorityColors: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
   low: "outline",
@@ -112,14 +105,14 @@ export function TaskListView({ projectId }: { projectId: string }) {
             <span>Updated</span>
           </div>
           {tasks.map((task) => (
-            <button
-              type="button"
+            <div
               key={task.id}
               className="grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b px-3 py-3 text-left text-sm transition-colors last:border-b-0 hover:bg-muted/50 md:grid-cols-[1fr_100px_80px_120px_100px] md:gap-2 md:px-4 md:py-2.5"
               onClick={() => setSelectedTaskId(task.id)}
             >
               <div className="min-w-0">
-                <p className="truncate font-medium">{task.title}</p>
+                <button className="block w-full truncate text-left font-medium">{task.title}</button>
+                <Badge variant={priorityColors[task.priority] ?? "secondary"} className="text-[10px] md:hidden">{task.priority}</Badge>
                 {task.description && (
                   <p className="truncate text-xs text-muted-foreground">
                     {task.description}
@@ -129,26 +122,7 @@ export function TaskListView({ projectId }: { projectId: string }) {
                   <RepositoryChips links={task.repositories} emptyLabel="Scope unspecified" />
                 </div>
               </div>
-              <div className="flex flex-col items-end gap-1 md:hidden">
-                <Badge
-                  variant={statusColors[task.status] ?? "secondary"}
-                  className="w-fit px-1.5 py-0 text-[10px]"
-                >
-                  {task.status.replace("_", " ")}
-                </Badge>
-                <Badge
-                  variant={priorityColors[task.priority] ?? "secondary"}
-                  className="w-fit px-1.5 py-0 text-[10px]"
-                >
-                  {task.priority}
-                </Badge>
-              </div>
-              <Badge
-                variant={statusColors[task.status] ?? "secondary"}
-                className="hidden w-fit px-1.5 py-0 text-[10px] md:inline-flex"
-              >
-                {task.status.replace("_", " ")}
-              </Badge>
+              <TaskProgress id={task.id} status={task.status} title={task.title} version={task.version} />
               <Badge
                 variant={priorityColors[task.priority] ?? "secondary"}
                 className="hidden w-fit px-1.5 py-0 text-[10px] md:inline-flex"
@@ -161,7 +135,7 @@ export function TaskListView({ projectId }: { projectId: string }) {
               <span className="hidden text-xs text-muted-foreground md:block">
                 {new Date(task.updatedAt).toLocaleDateString()}
               </span>
-            </button>
+            </div>
           ))}
         </div>
       )}

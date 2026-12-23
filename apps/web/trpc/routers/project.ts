@@ -1,13 +1,16 @@
 import { z } from "zod";
 import { router, ordinaryResourceProcedure as resourceProcedure } from "../init";
 import {
-  createResourceServices,
+  managedProjectIds, createResourceServices,
   createProjectSchema,
   updateProjectSchema,
   listProjectsSchema,
 } from "@task-weaver/core";
 
 export const projectRouter = router({
+  archiveImpact: resourceProcedure.input(z.object({ id: z.string().uuid() })).query(({ ctx, input }) =>
+    createResourceServices(ctx.identity).projectService.getArchiveImpact(ctx.db, input.id)),
+  managedIds: resourceProcedure.query(({ ctx }) => managedProjectIds(ctx.db, ctx.identity)),
   listSummary: resourceProcedure.input(listProjectsSchema.extend({ view: z.literal("summary").default("summary") }))
     .query(async ({ ctx, input }) => {
       const result = await createResourceServices(ctx.identity).projectService.listProjects(ctx.db, input);

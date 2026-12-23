@@ -89,10 +89,11 @@ export const updateTaskSchema = z.object({
 });
 
 export const updateTaskStatusSchema = z.object({
+  expectedVersion: z.number().int().nonnegative().optional(),
   status: taskStatusSchema,
   reason: z.string().optional(),
   force: z.boolean().default(false).describe(
-    "If true, skip blocking-dependency check and allow status change even when blockers are not done.",
+    "Deprecated. Progress edits report blockers and never override execution checks.",
   ),
   ...requirementLeaseFenceFields,
 });
@@ -194,6 +195,7 @@ export const batchUpdateTasksSchema = z.object({
       z.object({
         id: z.string().uuid(),
         status: taskStatusSchema.optional(),
+        expectedVersion: z.number().int().nonnegative().optional(),
         reason: z.string().optional(),
         title: z.string().min(1).max(500).optional(),
         description: z.string().optional(),

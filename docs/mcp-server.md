@@ -164,9 +164,11 @@ A typical collaboration is: read context, create a requirement and task, append
 a progress comment and update status. Task workers acquire their own fenced attempts.
 Project tasks require a requirement under the same project. Set `scope=personal`
 for personal tasks or document creation; no fabricated project is needed.
-Use task/document `expectedVersion` when updating fields to detect competing
-edits. Status calls preserve existing dependency/workflow checks but do not
-provide expectedVersion protection. `cancelled` remains terminal.
+Use `expectedVersion` for task status and task or document field updates.
+Project and requirement status edits accept `expectedStatus`. Project managers
+can archive or restore with `tw_projects_status`. Unfinished dependencies
+produce warnings on task progress edits and still block acquisition.
+Cancelled tasks and requirements remain terminal. See [Correct progress](progress.md).
 
 All calls enforce live key grants, ownership, both ends of relationships,
 requirement membership and workflow completion rules. Task

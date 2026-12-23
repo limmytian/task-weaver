@@ -11,6 +11,8 @@ const require = createRequire(import.meta.url);
 const { router } = require('../apps/web/trpc/init');
 const { workerRouter } = require('../apps/web/trpc/routers/worker');
 const { attentionRouter } = require('../apps/web/trpc/routers/attention');
+const { taskRouter } = require('../apps/web/trpc/routers/task');
+const { requirementRouter } = require('../apps/web/trpc/routers/requirement');
 const { projectRouter } = require('../apps/web/trpc/routers/project');
 const api = createRequire(new URL('../apps/api/package.json', import.meta.url));
 const { eq, and } = api('drizzle-orm');
@@ -37,8 +39,8 @@ test('browser inspects and resolves an expired worker with live authorization', 
   const seed = async () => (await db.insert(workerAttempts).values({ projectId: f.project.id, requirementId: req!.id, taskId: task!.id, actorId: f.owner.context.actor.id, credentialId: randomUUID(), workerId: randomUUID(), nodeId: 'browser-fixture', tokenHash: 'fixture', planRevision: 1, status: 'attention', expiresAt: new Date(0) }).returning())[0]!;
   const attempt = await seed();
   const auth = createAuthenticationRuntime(db, f.configuration);
-  const appRouter = router({ worker: workerRouter, attention: attentionRouter, project: projectRouter });
-  const bundle = await build({ entryPoints: ['apps/web/lib/worker-browser-fixture.tsx'], bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', tsconfig: 'apps/web/tsconfig.json', define: { fixture: JSON.stringify({ projectId: f.project.id, csrf: f.owner.headers.get('x-csrf-token') }), 'process.env.NODE_ENV': '"test"', 'process.env': '{}'  } });
+  const appRouter = router({ task: taskRouter, requirement: requirementRouter, worker: workerRouter, attention: attentionRouter, project: projectRouter });
+  const bundle = await build({ entryPoints: ['apps/web/lib/worker-browser-fixture.tsx'], bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', tsconfig: 'apps/web/tsconfig.json', define: { fixture: JSON.stringify({ projectId: f.project.id, requirementId: req!.id, taskId: task!.id, csrf: f.owner.headers.get('x-csrf-token') }), 'process.env.NODE_ENV': '"test"', 'process.env': '{}'  } });
   handler = async request => new URL(request.url).pathname.startsWith('/api/trpc')
     ? fetchRequestHandler({ endpoint: '/api/trpc', req: request, router: appRouter, createContext: () => ({ db, auth, req: request, responseHeaders: new Headers() }) })
     : new Response(`<div id="root"></div><script>${bundle.outputFiles[0].text}</script>`, { headers: { 'content-type': 'text/html' } });
@@ -63,6 +65,41 @@ test('browser inspects and resolves an expired worker with live authorization', 
   await page.getByRole('heading', { name: 'Browser recovery', exact: true }).waitFor({ state: 'detached' });
   assert.equal((await db.query.tasks.findFirst({ where: eq(tasks.id, task!.id) }))!.status, 'todo');
   assert.equal((await db.query.workerAttempts.findFirst({ where: eq(workerAttempts.id, attempt.id) }))!.status, 'resolved');
+  await page.goto(origin + '/board');
+  await page.addStyleTag({ content: '[data-board-column] { width: 280px; min-height: 280px; display: inline-block; vertical-align: top; }' });
+  const card = page.getByText(task!.title, { exact: true }).first();
+  await card.waitFor();
+  const from = await card.boundingBox();
+  const to = await page.locator('[data-board-column="in_progress"]').boundingBox();
+  await page.mouse.move(from.x + 5, from.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 24, from.y + 10, { steps: 5 });
+  await page.mouse.move(to.x + 80, to.y + 120, { steps: 14 });
+  await page.mouse.up();
+  await page.locator('[data-board-column="in_progress"]').getByText(task!.title, { exact: true }).waitFor();
+  await page.goto(origin + '/progress');
+  const change = async (label: string, status: string) => {
+    const select = page.getByLabel('Progress for ' + label);
+    await select.selectOption(status);
+    await page.waitForFunction(([name, value]: string[]) => {
+      const element = document.querySelector('select[aria-label="Progress for ' + name + '"]') as HTMLSelectElement;
+      return element?.value === value && !element.disabled;
+    }, [label, status]);
+  };
+  await change(req!.title, 'done');
+  await change(req!.title, 'in_progress');
+  await change(task!.title, 'done');
+  await change(task!.title, 'todo');
+  await page.getByRole('button', { name: 'Archive project' }).click();
+  await page.getByText(/1 to do.*0 running/).waitFor();
+  await page.getByRole('button', { name: 'Archive', exact: true }).click();
+  await page.getByRole('button', { name: 'Restore project' }).waitFor();
+  await page.reload();
+  await page.getByRole('button', { name: 'Restore project' }).click();
+  await page.getByRole('button', { name: 'Archive project' }).waitFor();
+  assert.equal((await db.query.requirements.findFirst({ where: eq(requirements.id, req!.id) }))!.status, 'in_progress');
+  assert.equal((await db.query.tasks.findFirst({ where: eq(tasks.id, task!.id) }))!.status, 'todo');
+  await page.goto(origin);
   await db.update(tasks).set({ status: 'in_progress' }).where(eq(tasks.id, task!.id));
   const [source] = await db.insert(workerQuotaSources).values({ projectId: f.project.id, actorId: f.owner.context.actor.id, source: randomUUID(), state: 'cooldown', observedAt: new Date(), retryAt: new Date(Date.now() + 60000), windows: [{ minutes: 300, remaining: 0, resetAt: null }] }).returning();
   const wait = await seed();

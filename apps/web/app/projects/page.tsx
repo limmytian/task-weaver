@@ -1,4 +1,5 @@
 "use client";
+import { ProjectStatusAction } from "@/components/progress-controls";
 import { FirstSuccessStart } from "@/components/first-success-guide";
 
 import { useMemo, useState } from "react";
@@ -219,7 +220,7 @@ export default function ProjectsPage() {
               return (
                 <div key={project.id} className="relative group">
                   <Link href={`/projects/${project.id}`}>
-                    <Card className="h-full gap-3 rounded-lg py-0 transition-colors hover:border-foreground/20">
+                    <Card className="gap-3 rounded-lg py-0 transition-colors hover:border-foreground/20">
                       <CardHeader className="p-4">
                         <div className="flex items-start justify-between">
                           <CardTitle className="min-w-0 pr-10 text-base leading-snug">
@@ -245,6 +246,7 @@ export default function ProjectsPage() {
                       </CardHeader>
                     </Card>
                   </Link>
+                  <div className="mt-2"><ProjectStatusAction id={project.id} status={project.status} name={project.name} /></div>
                   <Button
                     variant="ghost"
                     size="icon"

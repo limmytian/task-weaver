@@ -301,20 +301,16 @@ Source integration does not authorize release/deployment.
 
 ### Status Rules
 
-**Tasks**: Status changes are flexible, except `cancelled` is terminal. Dependency
-and dependency checks still apply.
+Tasks and requirements can move directly between progress states, including
+reopening completed work. Cancelled items stay terminal. A task entering
+`done` receives a completion timestamp. Reopening clears it. Unfinished
+dependencies produce warnings and continue to block automatic acquisition.
+Progress corrections never substitute for delivery, acceptance or integration.
+Use `--expected-version` for task status and `--expected-status` for project
+or requirement changes. Resolve active execution in Workers first.
 
-**Requirements** follow the server's delivery state machine. A `draft` must be
-approved before entering execution. `done` can remain done or be archived;
-`cancelled` and `archived` are terminal. Review and integration transitions also
-depend on the configured workflow and its evidence and authority checks. Read the
-current requirement and workflow before changing its state.
-
-Side effects on tasks: `done` → sets `completedAt`; leaving `done` → clears it. Every status change → recorded in `task_status_log`.
-
-**Dependency enforcement**: Moving a task to `in_progress`, `in_review`, or `done` is blocked if it has unfinished task-level `blocks` dependencies. Worker acquisition is blocked if the requirement has unfinished requirement-level `blocks` dependencies. Pass `--force` (CLI) or `force=true` (REST) only for task status transitions.
-
-**Projects**: `active` \| `archived`. Delete = archive.
+Project managers can archive projects and restore them with
+`tw project update <id> --status active`. Child records and history are retained.
 
 ### IDs and Timestamps
 

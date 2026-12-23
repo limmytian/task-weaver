@@ -116,6 +116,8 @@ PATCH /api/v1/projects/:id
 { "name": "New Name", "description": "...", "status": "archived" }
 ```
 
+To restore an archived project, send only `status` set to `active` and optionally `expectedStatus` set to `archived`. Project management permission is required.
+
 `defaultWorkflow` accepts a validated requirement workflow object or `null` to clear the project default. New requirements without an override inherit this value; when it is null, they use the `basic` workflow.
 
 ### Get Project Statistics
@@ -386,7 +388,7 @@ PATCH /api/v1/tasks/:id/status
 { "status": "in_progress", "reason": "Starting work" }
 ```
 
-Cannot transition out of `cancelled`.
+Use `expectedVersion` to guard single or batch updates. Unfinished dependencies return warnings and still block execution. Cancelled tasks remain terminal.
 
 ### Delete (Cancel) Task
 
@@ -579,7 +581,7 @@ Returns requirement with linked tasks and documents.
 PATCH /api/v1/requirements/:id
 ```
 
-All fields optional. `modelTier` describes the requested model tier and accepts `fast`, `standard`, or `strong`. `workflowPreset` or `workflow` can replace the resolved workflow only while the requirement is draft or approved and all tasks are unstarted.
+Use `expectedStatus` to protect progress edits. Changing progress preserves stage decisions and repository evidence. All fields optional. `modelTier` describes the requested model tier and accepts `fast`, `standard`, or `strong`. `workflowPreset` or `workflow` can replace the resolved workflow only while the requirement is draft or approved and all tasks are unstarted.
 
 Optional `reason` is trimmed, must contain 1–2000 characters, and is saved as `metadata.reason` on the update activity record. It is not an entity field and is not echoed in the updated entity. Omitting it preserves the existing update behavior.
 

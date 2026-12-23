@@ -31,7 +31,7 @@ test("human PR reconciliation verifies server evidence, authority, leases, retri
   assert.equal((await retry()).status, 400);
   const retryAudit = await db.query.activityLog.findMany({ where: eq(activityLog.entityId, retryCase.r.id) });
   assert.equal(retryAudit.filter(a => a.action === "repository_delivery_retry_requested").length, 1);
-  // A historical requirement retains its legacy completion guard.
+  // A historical progress edit must leave real repository delivery unchanged.
   await db.update(requirements).set({ workflow: null, workflowSource: null }).where(eq(requirements.id, initial.r.id));
   let current = initial.link;
   let row = { number: 12, html_url: "https://github.com/acme/app/pull/12", state: "open", merged: false, merged_at: null as string | null, merge_commit_sha: null as string | null, head: { sha: "a".repeat(40), ref: "feature" }, base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/app" } } };
@@ -52,9 +52,10 @@ test("human PR reconciliation verifies server evidence, authority, leases, retri
   const openRequest = concurrentRequests[successIndex]!;
   const open = await json(concurrent[successIndex]!); current = open.link;
   assert.equal(current.deliveryStatus, "in_review"); assert.equal(current.reviewStatus, "pending");
-  const incomplete = await json(await api(`/requirements/${initial.r.id}`, "PATCH", { status: "done" }), 400);
-  assert.match(incomplete.error, /every repository delivery/);
-  assert.equal(incomplete.code, "requirement_validation_failed");
+  const corrected = await json(await api(`/requirements/${initial.r.id}`, "PATCH", { status: "done" }));
+  assert.equal(corrected.status, "done");
+  assert.equal((await db.query.requirementRepositories.findFirst({ where: eq(requirementRepositories.id, current.id) }))!.deliveryStatus, "in_review");
+  await json(await api(`/requirements/${initial.r.id}`, "PATCH", { status: "approved" }));
   const limitedKey = await f.identity.issueKey(f.owner.headers, f.owner.context.actor.id, { name: "No project management", expiresAt: null, grants: [
     { scope: "project", projectId: f.project.id, permissions: ["resource.read", "resource.write", "repository.manage"] },
     { scope: "personal", actorId: f.owner.context.actor.id, permissions: ["resource.read"] },
@@ -103,9 +104,10 @@ test("human PR reconciliation verifies server evidence, authority, leases, retri
   current = workflow.link; await json(await sync());
   const unchanged = await json(await api(`/requirements/${workflow.r.id}`)); assert.equal(unchanged.status, "approved"); assert.equal(unchanged.workflowState.acceptance, "pending");
   assert.equal(unchanged.workflowOutputs[0].headCommit, row.head.sha);
-  const workflowIncomplete = await json(await api(`/requirements/${workflow.r.id}`, "PATCH", { status: "done" }), 400);
-  assert.equal(workflowIncomplete.error, "Requirement workflow stages are not complete");
-  let stateRevision = unchanged.workflowStateRevision;
+  const workflowProgress = await json(await api(`/requirements/${workflow.r.id}`, "PATCH", { status: "done" }));
+  assert.deepEqual(workflowProgress.workflowState, unchanged.workflowState);
+  const restored = await json(await api(`/requirements/${workflow.r.id}`, "PATCH", { status: "approved" }));
+  let stateRevision = restored.workflowStateRevision;
   for (const stage of ["delivery", "acceptance", "integration"]) {
     const advanced = await json(await api(`/requirements/${workflow.r.id}/workflow-advance`, "POST", { stage, expectedRevision: stateRevision, reason: "Human verified configured stage" }));
     stateRevision = advanced.workflowStateRevision;
@@ -200,7 +202,7 @@ test("human PR reconciliation verifies server evidence, authority, leases, retri
   directLink = branchWorkflow.link; await json(await syncDirect());
   let branchState = await json(await api(`/requirements/${branchWorkflow.r.id}`));
   assert.equal(branchState.workflowState.acceptance, "pending"); assert.equal(branchState.workflowOutputs[0].type, "git_branch");
-  assert.equal((await api(`/requirements/${branchWorkflow.r.id}`, "PATCH", { status: "done" })).status, 400);
+  assert.equal(branchState.workflowState.integration, "pending");
   for (const stage of ["delivery", "acceptance", "integration"]) {
     branchState = await json(await api(`/requirements/${branchWorkflow.r.id}/workflow-advance`, "POST", { stage, expectedRevision: branchState.workflowStateRevision, reason: "Owner verified configured direct integration stage" }));
   }

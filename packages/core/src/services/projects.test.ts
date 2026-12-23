@@ -42,7 +42,16 @@ class FakeProjectDb {
   requirementClaims = new Map<string, Row>();
   activityLog: Row[] = [];
 
+  select() {
+    return { from: (table: unknown) => ({ where: (where: unknown) => {
+      const rows = table === projects ? [this.projects.get(String(collectSqlParams(where)[0]))] : [];
+      return Object.assign(rows, { for: () => rows });
+    } }) };
+  }
+
   query = {
+    requirementClaims: { findFirst: async () => undefined },
+    tiAgentRuns: { findFirst: async () => undefined },
     projects: {
       findFirst: async (options: Row) => {
         const id = collectSqlParams(options?.where).find((param): param is string => typeof param === "string");

@@ -5,17 +5,17 @@ import { requireExecutionSynchronization } from "./execution-synchronization";
 import { planningImpact, invalidatePlanningExecutions, planningChangeSnapshot } from "./planning-impact";
 import { withEventActor } from "./durable-events";
 import { synchronizeAuthorizedMcpTools } from "./mcp-sync";
-import { getArchivedResourceReadAuthority } from "./api-keys";
+import { projectStatusAuthority, getArchivedResourceReadAuthority } from "./api-keys";
 import { requireDaemonLease } from './daemon-lease-authorization';
 import { createTiExecutionService, isTiExecutionOperation } from './ti-execution';
 import { inArray, and, eq, isNull, sql, desc } from "drizzle-orm";
 import {
   startDatabasePhase, apiKeyProjectCreations, apiKeys, projectPreferences, type Database, daemons, requirementClaims, projects, requirements, tiAgentRuns, tasks, documents, memories, executionSlices,
   mcpServers, mcpTools, mcpLocalRequests, requirementRepositories, skillPackages, skillPackageVersions, embeddingProfiles, embeddingJobs, embeddingGenerations, taskDependencies, requirementDependencies, documentLinks, documentTaskLinks,
-  documentRequirementLinks, projectMemberships, activityLog, executionDelegations, taskClaims, taskComments, workflowOutputs, planDrafts,
+  documentRequirementLinks, projectMemberships, activityLog, executionDelegations, workerAttempts, taskClaims, taskComments, workflowOutputs, planDrafts,
 } from "@task-weaver/db";
 import {
-  AuthenticationError, AuthorizationError, ConflictError, NotFoundError, ValidationError, type Actor,
+  ProgressConflictError, AuthenticationError, AuthorizationError, ConflictError, NotFoundError, ValidationError, type Actor,
   type VerifiedRequestContext, stableActorReferenceSchema, credentialGrantsSchema, stagedPlanSchema,
 } from "@task-weaver/contracts";
 import * as projectImplementation from "./projects";
@@ -71,7 +71,7 @@ const readById: Record<string, ResourceKind> = {
   getTaskClaim: "task", getRequirementClaim: "requirement", listExecutionSlices: "requirement",
   listRequirementDependencies: "requirement", checkBlockingDependencies: "task", checkBlockingRequirementDependencies: "requirement",
   getBacklinks: "document", getDocumentVersion: "document",
-  getProjectStats: "project", getProjectHealthDashboard: "project", getKnowledgeGraph: "project",
+  getArchiveImpact: "project", getProjectStats: "project", getProjectHealthDashboard: "project", getKnowledgeGraph: "project",
   listWorkflowOutputs: "requirement", describeWorkflowEvidence: "requirement",
   listWorkflowInputs: "requirement",
   getWorkflowCleanupEligibility: "requirement",
@@ -128,7 +128,10 @@ function bindServices(context?: VerifiedRequestContext) {
           await lockIdentityLifecycle(tx);
           const txDb = tx as unknown as Database;
           const live = await resourceAuthority(tx, context);
-          const authority = !live.bounds && archivedReadOperations.has(name)
+          const statusOnly = name === "updateProject" && !!args[2]?.status &&
+            Object.keys(args[2]).every(key => ["status", "expectedStatus"].includes(key));
+          const authority = statusOnly ? await projectStatusAuthority(tx, context)
+            : !live.bounds && archivedReadOperations.has(name)
             ? await getArchivedResourceReadAuthority(tx, context) : live;
           const actor: Actor = { id: authority.actor.id, type: authority.actor.type };
           for (const arg of args.slice(1)) {
@@ -139,12 +142,31 @@ function bindServices(context?: VerifiedRequestContext) {
           const call = [...args];
           call[0] = txDb;
           await authorizeOperation(txDb, authority, group, name, call, context);
-          if (actor.type === "agent" && group === "task" && ["updateTask", "updateTaskStatus", "batchUpdateTasks"].includes(name)) {
+          if (actor.type === "agent" && group === "task" && ["updateTask", "updateTaskStatus", "deleteTask", "batchUpdateTasks"].includes(name)) {
             const ids: string[] = name === "batchUpdateTasks" ? call[1].updates.map((update: { id: string }) => update.id) : [call[1]];
             const projectRows = await tx.select({ id: projects.id, workerMode: projects.workerMode }).from(projects)
               .innerJoin(tasks, eq(tasks.projectId, projects.id)).where(inArray(tasks.id, ids)).orderBy(projects.id).for("update", { of: projects });
             if (projectRows.some(project => project.workerMode === "thin")) {
-              throw new ValidationError("Agent task updates require a fenced thin worker result in this project");
+              const statusEdit = name === "deleteTask" || name === "updateTaskStatus" || (name === "batchUpdateTasks" && call[1].updates.every((item: Record<string, unknown>) =>
+                item.status && Object.keys(item).every(key => ["id", "status", "reason", "expectedVersion"].includes(key))));
+              if (!statusEdit || authority.bounds) throw new ProgressConflictError("worker_fence_required");
+              const ownAttempt = await tx.query.workerAttempts.findFirst({ where: and(inArray(workerAttempts.taskId, ids),
+                eq(workerAttempts.credentialId, context.credential.id)) });
+              if (ownAttempt) throw new ProgressConflictError("worker_fence_required");
+            }
+          }
+          // A quota wait holds a recovery reservation. Cancelling it needs the same authority as the recovery UI.
+          const cancelTasks: string[] = name === "batchUpdateTasks"
+            ? call[1].updates.filter((item: { status?: string }) => item.status === "cancelled").map((item: { id: string }) => item.id)
+            : name === "deleteTask" || (name === "updateTaskStatus" && call[2] === "cancelled") ? [call[1]] : [];
+          const cancelRequirement = name === "deleteRequirement" || (name === "updateRequirement" && call[2].status === "cancelled");
+          if (cancelTasks.length || cancelRequirement) {
+            const waits = await tx.select({ projectId: workerAttempts.projectId }).from(workerAttempts).where(and(
+              cancelRequirement ? eq(workerAttempts.requirementId, call[1]) : inArray(workerAttempts.taskId, cancelTasks),
+              eq(workerAttempts.status, "attention"), sql`${workerAttempts.result}->>'outcome' = 'quota'`));
+            for (const wait of waits) {
+              if (actor.type !== "human") throw new AuthorizationError();
+              requireScope(authority, { projectId: wait.projectId }, "project.manage");
             }
           }
           if (group === "plan" && name === "applyPlan") call[3] = createResourceServices(context);
@@ -199,11 +221,11 @@ function bindServices(context?: VerifiedRequestContext) {
             // Archive instead of cascading project data into unowned/global resources.
             result = await projectImplementation.updateProject(txDb, call[1], { status: "archived" }, actor);
           } else if (name === "batchUpdateTasks") {
-            result = [];
-            for (const update of call[1].updates) {
-              const { id, status, reason, ...fields } = update;
-              if (Object.keys(fields).length) await taskImplementation.updateTask(txDb, id, fields, actor);
-              result.push(status === undefined ? await taskImplementation.getTask(txDb, id) : await taskImplementation.updateTaskStatus(txDb, id, status, actor, reason));
+            result = await withEventActor(actor, () => taskImplementation.batchUpdateTasks(txDb, call[1], actor));
+            for (const item of result) {
+              if (item.changed && ["done", "cancelled"].includes(item.status))
+                await tx.update(executionDelegations).set({ revokedAt: new Date() }).where(and(isNull(executionDelegations.revokedAt),
+                  sql`${item.id}::uuid = ANY(${executionDelegations.taskIds})`, item.status === "done" ? inArray(executionDelegations.purpose, ["execute", "automation"]) : undefined));
             }
           } else {
             if (group === "daemon" && name === "registerDaemon") {
@@ -221,7 +243,7 @@ function bindServices(context?: VerifiedRequestContext) {
           }
           const changedTaskId = ["updateTask", "updateTaskStatus", "addTaskDependency", "addTaskRepository", "removeTaskRepository"].includes(name)
             ? call[1] : name === "createTask" ? result?.id : undefined;
-          await invalidatePlanningExecutions(txDb, impact, name, previousClaims, changedTaskId, changeSnapshot, result?.status);
+          if (result?.changed !== false) await invalidatePlanningExecutions(txDb, impact, name, previousClaims, changedTaskId, changeSnapshot, result?.status);
           if (group === "requirement" && result?.id && impact.includes(result.id)) {
             const currentPlan = await tx.query.requirements.findFirst({ where: eq(requirements.id, result.id) });
             if (currentPlan) result = { ...result, planRevision: currentPlan.planRevision, evidenceNeedsReview: currentPlan.evidenceNeedsReview };
@@ -231,10 +253,10 @@ function bindServices(context?: VerifiedRequestContext) {
             if (group === "memory") await auditIdentity(tx, `memory.${name}`, actor.id, actor.id, entityId);
             else await tx.insert(activityLog).values({ entityType: group === "claim" ? "task" : group as "project" | "requirement" | "task" | "document", entityId, action: name, actorId: actor.id, actorType: actor.type });
           }
-          if (group === "task" && ["updateTask", "updateTaskStatus"].includes(name) && ["done", "cancelled"].includes(result?.status)) {
+          if (result?.changed !== false && group === "task" && ["updateTask", "updateTaskStatus", "deleteTask"].includes(name) && ["done", "cancelled"].includes(result?.status)) {
             await tx.update(executionDelegations).set({ revokedAt: new Date() }).where(and(isNull(executionDelegations.revokedAt), sql`${call[1]}::uuid = ANY(${executionDelegations.taskIds})`, result.status === "done" ? inArray(executionDelegations.purpose, ["execute", "automation"]) : undefined));
           }
-          if (group === "requirement" && ["updateRequirement", "updateRequirementStatus", "advanceWorkflowStage"].includes(name) && ["done", "cancelled", "archived"].includes(result?.status)) {
+          if (result?.changed !== false && group === "requirement" && ["updateRequirement", "updateRequirementStatus", "advanceWorkflowStage"].includes(name) && ["done", "cancelled", "archived"].includes(result?.status)) {
             await tx.update(executionDelegations).set({ revokedAt: new Date() }).where(and(isNull(executionDelegations.revokedAt), eq(executionDelegations.requirementId, call[1])));
           }
           if (group === "task" && name === "updateTask" && ["requirementId", "executionSliceId", "assignee", "assigneeType"].some(key => key in (call[2] ?? {}))) {
@@ -256,7 +278,7 @@ function bindServices(context?: VerifiedRequestContext) {
           if (["updateRepository", "archiveRepository"].includes(name)) {
             await tx.update(executionDelegations).set({ revokedAt: new Date() }).where(and(isNull(executionDelegations.revokedAt), sql`${call[1]}::uuid = ANY(${executionDelegations.repositoryIds})`));
           }
-          if (["updateProject", "deleteProject"].includes(name) && result?.status === "archived") {
+          if (result?.changed !== false && ["updateProject", "deleteProject"].includes(name) && result?.status === "archived") {
             await tx.update(executionDelegations).set({ revokedAt: new Date() }).where(and(isNull(executionDelegations.revokedAt), eq(executionDelegations.projectId, call[1])));
           }
           if (authority.bounds && group === "package" && name === "getPackage") {
@@ -624,7 +646,7 @@ async function authorizeOperation(db: Database, authority: ResourceAuthority, gr
     return;
   }
   if (readById[name]) {
-    const scope = await requireResource(db, authority, readById[name]!, id);
+    const scope = await requireResource(db, authority, readById[name]!, id, name === "getArchiveImpact" ? "project.manage" : "resource.read");
     if (name === "describeWorkflowEvidence") {
       const output = await db.query.workflowOutputs.findFirst({ where: and(eq(workflowOutputs.id, call[2]), eq(workflowOutputs.requirementId, id)) });
       if (!output) throw new NotFoundError("Output not found");

@@ -23,6 +23,7 @@ export const mcpServerErrorCodeSchema = z.enum([
   "unauthenticated",
   "forbidden",
   "not_found",
+  "execution_pending", "progress_changed", "cancelled_terminal", "worker_fence_required",
   "version_conflict",
   "dependency_conflict",
   "claim_conflict",
@@ -63,7 +64,7 @@ export const mcpServerReadTools = [
 ] as const;
 
 export const mcpServerWriteTools = [
-  "tw_events_ack",
+  "tw_projects_status", "tw_events_ack",
   "tw_skills_run", "tw_mcp_call",
   "tw_requirements_create", "tw_requirements_update",
   "tw_requirement_dependencies_add", "tw_requirement_dependencies_remove",

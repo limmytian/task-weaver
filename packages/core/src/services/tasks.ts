@@ -1,3 +1,5 @@
+import { guardProgress } from "./progress";
+import { ProgressConflictError } from "@task-weaver/contracts";
 import type { SQL } from "drizzle-orm";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
@@ -14,7 +16,6 @@ import {
   requirementRepositories,
   requirements,
   repositories,
-  projects,
 } from "@task-weaver/db";
 import { emitDurable } from "./durable-events";
 import type { Actor } from "@task-weaver/contracts";
@@ -28,12 +29,12 @@ import type {
   BatchUpdateTasksInput,
   CreatePersonalTaskInput,
 } from "@task-weaver/contracts";
-import { NotFoundError, ValidationError, ConflictError, DependencyConflictError } from "@task-weaver/contracts";
+import { NotFoundError, ValidationError, ConflictError } from "@task-weaver/contracts";
 import { checkBlockingDependencies } from "./claims";
 import { assertRequirementLease } from "./claims";
 import type { RequirementLeaseFence } from "@task-weaver/contracts";
 import { requirementStatusAfterTaskCreation } from "./daemon-state-machine";
-import { reconcileCompletedRequirement, updateRequirement } from "./requirements";
+import { updateRequirement } from "./requirements";
 import { recordTaskStatusProgress } from "./daemon-progress";
 import { assertExecutionSliceCanAdvance } from "./execution-slice-policy";
 
@@ -506,47 +507,21 @@ export async function updateTaskStatus(
   newStatus: TaskStatus,
   actor: Actor,
   reason?: string,
-  force?: boolean,
+  _force?: boolean,
   leaseFence?: RequirementLeaseFence,
+  expectedVersion?: number,
 ) {
-  const task = await getTask(db, id);
-  let activeRequirementClaim: Awaited<ReturnType<typeof assertRequirementLease>> = null;
-
-  if (task.requirementId && (!["todo", "cancelled"].includes(newStatus) || leaseFence?.daemonId || leaseFence?.leaseGeneration !== undefined)) {
-    activeRequirementClaim = await assertRequirementLease(db, task.requirementId, actor, leaseFence);
-  }
-
-  if (task.requirementId && !activeRequirementClaim) await db.select({ id: requirements.id }).from(requirements).where(eq(requirements.id, task.requirementId)).for("update");
-
-  if (task.status === "cancelled") {
-    throw new ValidationError(
-      "Cannot change status of a cancelled task. Create a new task instead.",
-    );
-  }
-  if (task.requirementId && task.status === "done" && !["done", "cancelled"].includes(newStatus)) {
-    const requirement = await db.query.requirements.findFirst({ where: eq(requirements.id, task.requirementId) });
-    if (requirement?.workflow && !["done", "cancelled", "archived"].includes(requirement.status)) await routeRequirementForCreatedTask(db, task.requirementId, newStatus, actor, leaseFence ?? {});
-  }
-
-  if (
-    task.executionSliceId
-    && (newStatus === "in_progress" || newStatus === "in_review" || newStatus === "done")
-  ) {
-    const project = task.projectId ? await db.query.projects.findFirst({ where: eq(projects.id, task.projectId), columns: { workerMode: true } }) : null;
-    if (project?.workerMode !== "thin") await assertExecutionSliceCanAdvance(db, task.executionSliceId);
-  }
-
-  // Dependency enforcement: block advancement when upstream tasks are incomplete
-  if (!force && (newStatus === "in_progress" || newStatus === "in_review" || newStatus === "done")) {
-    const blockers = await checkBlockingDependencies(db, id);
-    if (blockers.length > 0) {
-      const blockerList = blockers.map(b => `"${b.title}" (${b.status})`).join(", ");
-      throw new DependencyConflictError(
-        `Cannot move to '${newStatus}': blocked by unfinished dependencies: ${blockerList}. ` +
-        `Complete them first, or use force=true to override.`,
-      );
-    }
-  }
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).for("update");
+  if (!task) throw new NotFoundError("Task not found");
+  if (expectedVersion !== undefined && task.version !== expectedVersion) throw new ProgressConflictError("progress_changed", task.version);
+  const blockers = await checkBlockingDependencies(db, id);
+  const warnings = blockers.length ? [{ code: "unfinished_dependencies", count: blockers.length, next: "Complete blocking tasks before automatic acquisition." }] : [];
+  if (task.status === newStatus) return { ...task, changed: false, warnings };
+  if (task.status === "cancelled") throw new ProgressConflictError("cancelled_terminal", task.version);
+  const activeRequirementClaim = task.requirementId ? await assertRequirementLease(db, task.requirementId, actor, leaseFence) : null;
+  if (!leaseFence?.daemonId) await guardProgress(db, { taskId: id }, actor, newStatus, task.version);
+  if (leaseFence?.daemonId && task.executionSliceId && ["in_progress", "in_review", "done"].includes(newStatus))
+    await assertExecutionSliceCanAdvance(db, task.executionSliceId);
 
   const now = new Date();
 
@@ -608,11 +583,10 @@ export async function updateTaskStatus(
     });
   }
 
-  if (task.requirementId && !activeRequirementClaim && ["done", "cancelled"].includes(newStatus)) await reconcileCompletedRequirement(db, task.requirementId, actor);
 
   await emitDurable(db, { type: "task_status_changed", projectId: task.projectId, taskId: id, from: task.status, to: newStatus });
 
-  return updated!;
+  return { ...updated!, changed: true, warnings };
 }
 
 export async function addTaskComment(
@@ -761,38 +735,9 @@ export async function deleteTask(
   id: string,
   actor: Actor,
 ) {
-  const task = await getTask(db, id);
-
-  if (task.status === "cancelled") {
-    throw new ValidationError("Task is already cancelled");
-  }
-
-  const [updated] = await db
-    .update(tasks)
-    .set({ status: "cancelled", updatedAt: new Date() })
-    .where(eq(tasks.id, id))
-    .returning();
-
-  await db.insert(taskStatusLog).values({
-    taskId: id,
-    fromStatus: task.status,
-    toStatus: "cancelled",
-    changedBy: actor.id,
-    changedByType: actor.type,
-    reason: "Task cancelled",
-  });
-
-  await db.insert(activityLog).values({
-    entityType: "task",
-    entityId: id,
-    action: "cancelled",
-    actorId: actor.id,
-    actorType: actor.type,
-  });
-
-  await emitDurable(db, { type: "task_deleted", projectId: task.projectId, taskId: id });
-
-  return updated!;
+  const result = await updateTaskStatus(db, id, "cancelled", actor, "Task cancelled");
+  if (result.changed) await emitDurable(db, { type: "task_deleted", projectId: result.projectId, taskId: id });
+  return result;
 }
 
 export async function removeTaskDependency(db: Database, depId: string, _expectedParentId?: string) {
@@ -890,9 +835,10 @@ export async function batchUpdateTasks(
   return db.transaction(async tx => {
     const txDb = tx as unknown as Database;
     const results = [];
-    for (const { id, status, reason, ...fields } of input.updates) {
-      if (Object.keys(fields).length) await updateTask(txDb, id, fields, actor);
-      results.push(status === undefined ? await getTask(txDb, id) : await updateTaskStatus(txDb, id, status, actor, reason));
+    for (const { id, status, reason, expectedVersion, ...fields } of input.updates) {
+      const edited = Object.keys(fields).length ? await updateTask(txDb, id, { ...fields, expectedVersion }, actor) : null;
+      results.push(status === undefined ? edited ?? await getTask(txDb, id)
+        : await updateTaskStatus(txDb, id, status, actor, reason, false, undefined, edited?.version ?? expectedVersion));
     }
     return results;
   });
@@ -985,7 +931,7 @@ export async function getKanbanBoardPage(
   const [rows, counts] = await Promise.all([
     db.query.tasks.findMany({
       where,
-      columns: { id: true, scope: true, projectId: true, requirementId: true, title: true,
+      columns: { id: true, version: true, scope: true, projectId: true, requirementId: true, title: true,
         status: true, priority: true, assignee: true, tags: true, expectedAt: true },
       extras: { description: sql<string | null>`left(${tasks.description}, 320)`.as("description_preview") },
       with: {

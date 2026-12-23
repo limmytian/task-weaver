@@ -303,6 +303,7 @@ export function registerRequirements(program: Command): void {
   req
     .command('update <id>')
     .description('update a requirement')
+    .option('--expected-status <status>', 'only change the observed requirement status')
     .option('--title <title>', 'new title')
     .option('--description <desc>', 'new description')
     .option('--status <status>', 'new status')
@@ -317,6 +318,7 @@ export function registerRequirements(program: Command): void {
     .action(async (id, opts) => {
       if (opts.workflow && opts.workflowFile) throw new Error('Choose either --workflow or --workflow-file')
       const body: Record<string, unknown> = {}
+      if (opts.expectedStatus) body.expectedStatus = opts.expectedStatus
       if (opts.reason !== undefined) body.reason = opts.reason
       if (opts.title) body.title = opts.title
       if (opts.description) body.description = opts.description

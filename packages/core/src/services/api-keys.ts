@@ -140,7 +140,15 @@ export async function authenticateScopedApiKey(
     .limit(1);
   if (!key) throw new AuthenticationError("invalid_credential");
   const now = new Date();
-  const authority = await liveKeyAuthority(db, key, now);
+  const authority = await liveKeyAuthority(db, key, now).catch(async error => {
+    if (!(error instanceof AuthorizationError)) throw error;
+    // A key scoped only to an archived project can authenticate for inventory and restoration.
+    const historical = await liveKeyAuthority(db, key, now, new Set(), true);
+    const grants = historical.grants.filter(g => g.scope === "project" && g.permissions.includes("resource.read"))
+      .map(g => ({ ...g, permissions: ["resource.read" as const] }));
+    if (!grants.length) throw error;
+    return { ...historical, grants };
+  });
   await db
     .update(apiKeys)
     .set({ lastUsedAt: now })
@@ -222,9 +230,29 @@ export async function getLiveRequestAuthority(
   context: VerifiedRequestContext,
   now = new Date(),
 ): Promise<{ actor: Principal; grants: AuthorizationGrant[]; bounds?: ExecutionBounds | null }> {
-  const authority = await currentAuthority(db, context, now);
+  const authority = await currentAuthority(db, context, now).catch(async error => {
+    if (!(error instanceof AuthorizationError) || context.credential.kind !== "api_key") throw error;
+    const inventory = await currentAuthority(db, context, now, true);
+    if (inventory.bounds || !inventory.grants.some(g => g.scope === "project" && g.permissions.includes("resource.read"))) throw error;
+    return { ...inventory, grants: [] };
+  });
   const bounds: ExecutionBounds | null = authority.bounds ?? null;
   return { actor: authority.actor, grants: authority.grants, bounds };
+}
+
+/** Only use this authority for a status-only project operation or its visibility check. */
+export async function projectStatusAuthority(db: AuthDatabase, context: VerifiedRequestContext) {
+  const current = await currentAuthority(db, context, new Date(), true);
+  if (current.bounds) throw new AuthorizationError();
+  const grants = current.grants.filter(g => g.scope === "project").map(g => ({
+    ...g, permissions: g.permissions.filter(p => p === "resource.read" || p === "project.manage"),
+  }));
+  return { actor: current.actor, grants, bounds: null };
+}
+
+export async function managedProjectIds(db: AuthDatabase, context: VerifiedRequestContext) {
+  const { grants } = await projectStatusAuthority(db, context);
+  return grants.flatMap(g => g.scope === "project" && g.permissions.includes("resource.read") && g.permissions.includes("project.manage") ? [g.projectId] : []);
 }
 
 /** Project inventory can include archived memberships without granting live operations. */

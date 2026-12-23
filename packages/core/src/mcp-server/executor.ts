@@ -24,6 +24,7 @@ import type { Database } from "@task-weaver/db";
 import type { VerifiedRequestContext } from "@task-weaver/contracts";
 import { AuthorizationError, stagedPlanSchema, isMcpServerToolAllowed, mcpServerCatalog, mcpServerReadTools, createTaskSchema, listTasksSchema, createRequirementSchema, updateRequirementSchema, updateTaskSchema, createDocumentSchema, updateDocumentSchema, listProjectsSchema, listRequirementsSchema, listDocumentsSchema } from "@task-weaver/contracts";
 import { createResourceServices } from "../services/resource-services";
+import { projectStatusAuthority } from "../services/api-keys";
 import { personalResourceOwnerId, resourceAuthority, canAccessResource } from "../services/resource-authorization";
 import type { McpExecutor } from "./index";
 
@@ -96,6 +97,8 @@ export function createAuthorizedMcpExecutor(db: Database, identity: VerifiedRequ
       case "tw_skill_package_read": return readMcpPackage(db, identity, "read", raw as { packageId: string }, storage);
       case "tw_projects_discover": return projects.discoverProjects(db, listProjectsSchema.parse(raw));
       case "tw_projects_list": return paged(await projects.listProjects(db, { ...listProjectsSchema.parse(raw), view: "summary" }));
+      case "tw_projects_status": return projects.updateProject(db, id, { status: raw.status as "active" | "archived",
+        ...(raw.expectedStatus ? { expectedStatus: raw.expectedStatus as "active" | "archived" } : {}) }, actor);
       case "tw_projects_get": return projects.getProject(db, id);
       case "tw_requirements_list": return paged(await requirements.listRequirements(db, { ...listRequirementsSchema.parse(raw), view: "summary" }));
       case "tw_requirements_get": return requirements.getRequirementRecord(db, id);
@@ -108,7 +111,7 @@ export function createAuthorizedMcpExecutor(db: Database, identity: VerifiedRequ
       case "tw_tasks_get": return tasks.getTask(db, id);
       case "tw_tasks_create": return tasks.createTask(db, createTaskSchema.parse({ ...raw, ...(raw.scope === "personal" ? owner : {}) }), actor);
       case "tw_tasks_update": return tasks.updateTask(db, id, updateTaskSchema.parse(raw.patch), actor);
-      case "tw_tasks_status": return tasks.updateTaskStatus(db, id, raw.status as "todo" | "in_progress" | "in_review" | "done" | "cancelled", actor, raw.reason as string | undefined);
+      case "tw_tasks_status": return tasks.updateTaskStatus(db, id, raw.status as "todo" | "in_progress" | "in_review" | "done" | "cancelled", actor, raw.reason as string | undefined, false, undefined, raw.expectedVersion as number | undefined);
       case "tw_task_comments_list": return tasks.listTaskCommentsPage(db, id, page);
       case "tw_task_comments_add": return tasks.addTaskComment(db, id, raw.content as string, actor);
       case "tw_task_dependencies_list": return tasks.listTaskDependenciesPage(db, id, page);
@@ -149,14 +152,15 @@ export async function authorizedMcpToolNames(db: Database, identity: VerifiedReq
   const delegatedReads = new Set(["tw_context_search", "tw_context_get", "tw_skill_packages_list", "tw_skill_packages_get", "tw_skill_package_files", "tw_skill_package_read", "tw_memories_search", "tw_memories_get", "tw_memories_preview", "tw_skill_packages_resolve"]);
   if (authority.bounds?.purpose === "execute" && canAccessResource(authority, { projectId: authority.bounds.projectId }, "mcp.invoke"))
     for (const name of ["tw_skill_runtimes_list", "tw_skills_run", "tw_mcp_search", "tw_mcp_tool", "tw_mcp_call", "tw_memories_record"]) delegatedReads.add(name);
-  const scopeKeys = authority.grants.flatMap(grant => grant.scope === "instance" ? [] : [mcpScopeKey(grant.scope === "project" ? { projectId: grant.projectId } : grant.scope === "personal" ? { personalOwnerId: grant.actorId } : {})]);
+  const inventory = authority.bounds ? authority : await projectStatusAuthority(db, identity);
+  const scopeKeys = [...authority.grants, ...inventory.grants].flatMap(grant => grant.scope === "instance" ? [] : [mcpScopeKey(grant.scope === "project" ? { projectId: grant.projectId } : grant.scope === "personal" ? { personalOwnerId: grant.actorId } : {})]);
   const policies = scopeKeys.length ? await db.select().from(mcpInvocationPolicies).where(inArray(mcpInvocationPolicies.scopeKey, scopeKeys)) : [];
   const names: string[] = [];
   for (const tool of mcpServerCatalog) {
     if (authority.bounds && (!["execute", "review", "automation"].includes(authority.bounds.purpose) || !delegatedReads.has(tool.name))) continue;
     const projectOnly = /^tw_(projects|requirements|requirement_dependencies|execution_slices|plan)_/.test(tool.name);
-    const permission = tool.name === "tw_usage_summary" ? "audit.read" : tool.name.startsWith("tw_mcp_") ? "mcp.invoke" : tool.name === "tw_projects_discover" ? "project.discover" : (mcpServerReadTools as readonly string[]).includes(tool.name) && tool.name !== "tw_plan_validate" ? "resource.read" : "resource.write";
-    for (const grant of authority.grants) {
+    const permission = tool.name === "tw_projects_status" ? "project.manage" : tool.name === "tw_usage_summary" ? "audit.read" : tool.name.startsWith("tw_mcp_") ? "mcp.invoke" : tool.name === "tw_projects_discover" ? "project.discover" : (mcpServerReadTools as readonly string[]).includes(tool.name) && tool.name !== "tw_plan_validate" ? "resource.read" : "resource.write";
+    for (const grant of (["tw_projects_status", "tw_projects_get", "tw_projects_list"].includes(tool.name) ? inventory : authority).grants) {
       if (grant.scope === "instance" || !grant.permissions.includes(permission)) continue;
       if (projectOnly && tool.name !== "tw_projects_discover" && grant.scope !== "project") continue;
       const scope = grant.scope === "project" ? { projectId: grant.projectId } : grant.scope === "personal" ? { personalOwnerId: grant.actorId } : {};

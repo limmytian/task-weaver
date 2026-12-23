@@ -124,7 +124,9 @@ export async function invalidatePlanningExecutions(db: Database, ids: string[], 
     });
     const done = await db.select({ id: tasks.id }).from(tasks).where(and(eq(tasks.requirementId, id), eq(tasks.status, 'done'))).limit(1);
     const outputs = await db.select({ id: workflowOutputs.id }).from(workflowOutputs).where(eq(workflowOutputs.requirementId, id)).limit(1);
-    if (done.length || outputs.length) await db.update(requirements).set({ evidenceNeedsReview: true }).where(eq(requirements.id, id));
+    const progressOnly = reason === 'updateRequirement' && change?.changedFields.length === 1
+      && change.changedFields[0] === 'status' && change.requirementId === id;
+    if (!progressOnly && (done.length || outputs.length)) await db.update(requirements).set({ evidenceNeedsReview: true }).where(eq(requirements.id, id));
     const affectedTasks = db.select({ id: tasks.id }).from(tasks).where(eq(tasks.requirementId, id));
     const cancelledRuns = await db.update(tiAgentRuns).set({ status: 'cancelled', completedAt: new Date(), leaseExpiresAt: new Date() }).where(and(inArray(tiAgentRuns.taskId, affectedTasks), inArray(tiAgentRuns.status, ['queued', 'running', 'in_review']))).returning({ id: tiAgentRuns.id, authorization: tiAgentRuns.authorization });
     await parkRevokedTiAttempts(db, cancelledRuns);

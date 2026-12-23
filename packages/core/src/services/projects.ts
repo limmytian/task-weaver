@@ -3,7 +3,7 @@ import type { SQL } from "drizzle-orm";
 import { eq, sql, and, gte, lt, inArray, or } from "drizzle-orm";
 import {
   type Database,
-  projects,
+  projects, workerAttempts,
   tasks,
   requirements,
   documents,
@@ -17,7 +17,8 @@ import {
 } from "@task-weaver/db";
 import type { Actor } from "@task-weaver/contracts";
 import type { CreateProjectInput, UpdateProjectInput, ListProjectsInput } from "@task-weaver/contracts";
-import { NotFoundError } from "@task-weaver/contracts";
+import { guardProgress } from "./progress";
+import { ProgressConflictError, NotFoundError } from "@task-weaver/contracts";
 
 export async function createProject(
   db: Database,
@@ -141,21 +142,34 @@ export async function listProjects(
 }
 
 
+export async function getArchiveImpact(db: Database, projectId: string) {
+  const [queue] = await db.select({ count: sql<number>`count(*)::int` }).from(tasks)
+    .where(and(eq(tasks.projectId, projectId), eq(tasks.status, "todo")));
+  const [work] = await db.select({ count: sql<number>`count(*)::int` }).from(workerAttempts)
+    .where(and(eq(workerAttempts.projectId, projectId), inArray(workerAttempts.status, ["running", "attention"])));
+  return { todo: queue?.count ?? 0, unresolved: work?.count ?? 0 };
+}
+
 export async function updateProject(
   db: Database,
   id: string,
   input: UpdateProjectInput,
   actor: Actor,
 ) {
-  const existing = await getProject(db, id);
+  const { expectedStatus, ...fields } = input;
+  const [existing] = await db.select().from(projects).where(eq(projects.id, id)).for("update");
+  if (!existing) throw new NotFoundError("Project not found");
+  if (expectedStatus && existing.status !== expectedStatus) throw new ProgressConflictError("progress_changed");
+  if (fields.status === existing.status && Object.keys(fields).length === 1) return { ...existing, changed: false };
 
   if (input.status === "archived") {
+    await guardProgress(db, { projectId: id }, actor, "archived");
     await deleteRequirementClaimsForProject(db, id);
   }
 
   const [updated] = await db
     .update(projects)
-    .set({ ...input, updatedAt: new Date() })
+    .set({ ...fields, updatedAt: new Date() })
     .where(eq(projects.id, id))
     .returning();
 
@@ -168,7 +182,7 @@ export async function updateProject(
     metadata: { changes: input, previous: { name: existing.name, status: existing.status } },
   });
 
-  return updated!;
+  return { ...updated!, changed: true };
 }
 
 export async function getProjectCounts(

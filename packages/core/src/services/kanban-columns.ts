@@ -30,7 +30,7 @@ export async function getKanbanBoardColumn(db: Database, projectId: string, inpu
   const cursor = input.cursor;
   const rows = await db.query.tasks.findMany({
     where: and(where, cursor ? sql`(${tasks.createdAt},${tasks.id}) > (${cursor.createdAt}::timestamptz,${cursor.id}::uuid)` : undefined),
-    columns: { id: true, scope: true, projectId: true, requirementId: true, title: true, status: true,
+    columns: { id: true, version: true, scope: true, projectId: true, requirementId: true, title: true, status: true,
       priority: true, assignee: true, tags: true, expectedAt: true, createdAt: true },
     extras: { cursorCreatedAt: sql<string>`to_char(${tasks.createdAt} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"), description: sql<string | null>`left(${tasks.description},320)`.as("description_preview") },
     with: { requirement: { columns: { id: true, projectId: true, title: true, status: true } },

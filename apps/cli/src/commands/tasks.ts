@@ -204,12 +204,14 @@ export function registerTasks(program: Command): void {
     .command('status <id> <status>')
     .description('change task status')
     .option('--reason <reason>', 'reason for status change')
-    .option('--force', 'skip dependency check')
+    .option('--expected-version <number>', 'require the current task version', Number)
+    .option('--force', 'deprecated compatibility flag, dependencies remain enforced for execution')
     .option('--json', 'output raw JSON')
     .action(async (id, status, opts) => {
       const data = await patch(`/api/v1/tasks/${id}/status`, {
         status,
         reason: opts.reason,
+        expectedVersion: opts.expectedVersion,
         force: opts.force,
       })
       if (opts.json) return printJson(data)

@@ -90,8 +90,9 @@ kubectl -n task-weaver create configmap task-weaver-mcp \
 列表返回精简分页结果，详情不会展开全部历史；搜索默认最多 20 条，总上限 50 条，
 返回 hasMore、匹配实体类型和文档搜索降级信息，不提供页数保证。
 
-任务和文档字段更新可传 `expectedVersion` 检测并发修改；状态变更保留依赖及工作流
-检查，但目前没有 expectedVersion 保护。cancelled 仍是终态。完成任务不代表需求验收或整合。
+任务状态、任务和文档字段更新可传 `expectedVersion`。项目和需求状态可传 `expectedStatus`。
+项目管理员可用 `tw_projects_status` 归档和恢复项目。依赖未完成时允许更正进度，自动领取仍受限。
+取消保持终态。详见[更正进度](progress.zh-CN.md)。
 关联操作校验两端访问权限，只读模式同时隐藏写工具并在执行入口拒绝写入。
 
 请求上限 1 MiB，完整工具结果上限 256 KiB（包含文本与结构化副本），每进程最多

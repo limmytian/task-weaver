@@ -131,9 +131,10 @@ export function TaskDetailSheet({
   };
 
   const updateStatus = trpc.task.updateStatus.useMutation({
-    onSuccess: () => {
+    onSuccess: result => {
       invalidateTaskQueries();
-      toast.success("Task status updated");
+      if (result.warnings.length) toast.warning(result.warnings[0]!.next);
+      else toast.success("Task status updated");
     },
     onError: (err) => toast.error("Failed to update task status", { description: err.message }),
   });
@@ -162,7 +163,7 @@ export function TaskDetailSheet({
   const decideTaskReview = (status: "done" | "in_progress") => {
     const reason = reviewReason.trim();
     if (!reason || !online || taskQuery.isError || !task || task.status !== "in_review") return;
-    updateStatus.mutate({ id: task.id, status, reason });
+    updateStatus.mutate({ id: task.id, status, reason, expectedVersion: task.version });
   };
 
   if (!task || resourceAccessLost(taskQuery.error)) {
@@ -232,7 +233,7 @@ export function TaskDetailSheet({
                 onValueChange={(value) =>
                   updateStatus.mutate({
                     id: task.id,
-                    status: value as typeof task.status,
+                    status: value as typeof task.status, expectedVersion: task.version,
                   })
                 }
                 disabled={task.status === "cancelled" || updateStatus.isPending || deleteTask.isPending}

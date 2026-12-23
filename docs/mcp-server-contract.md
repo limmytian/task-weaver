@@ -40,13 +40,14 @@ The `tw_` names below are fixed for both transports.
 | Tools | Existing service / REST source | Input and output rule |
 | --- | --- | --- |
 | `tw_projects_discover` | projectService; `/projects/discover` | Global directory permission; bounded ID/name/status only |
+| `tw_projects_status` | projectService.updateProject via PATCH `/projects/:id` | id, status and optional expectedStatus. Requires project.manage and read access. |
 | `tw_projects_list`, `tw_projects_get` | projectService; `/projects`, `/projects/:id` | Existing project filters plus bounded page; get by id |
 | `tw_requirements_list`, `tw_requirements_get` | requirementService; `/projects/:projectId/requirements`, `/requirements/:id` | List requires projectId; use listRequirementsSchema; detail by id |
 | `tw_requirements_create`, `tw_requirements_update` | requirementService; same routes | createRequirementSchema/updateRequirementSchema without workflow and lease controls; update takes id and patch |
 | `tw_requirement_dependencies_list`, `tw_requirement_dependencies_add`, `tw_requirement_dependencies_remove` | requirementService; `/requirements/:id/dependencies[/:depId]` | Parent id plus createRequirementDependencySchema or dependency id; validate both resources |
 | `tw_tasks_list`, `tw_tasks_get` | taskService; `/projects/:projectId/tasks`, `/personal/tasks`, `/tasks/:id` | Preserve listTasksSchema scope refinement; get by id |
 | `tw_tasks_create`, `tw_tasks_update` | taskService; project/personal creation routes and `/tasks/:id` | Preserve createTaskSchema membership refinement; personal owner derives from credentials; update uses expectedVersion |
-| `tw_tasks_status` | taskService.updateTaskStatus; `/tasks/:id/status` | id, status, optional reason; no force or daemon lease fields |
+| `tw_tasks_status` | taskService.updateTaskStatus; `/tasks/:id/status` | id, status, optional reason and expectedVersion. Returns dependency warnings. |
 | `tw_task_comments_list`, `tw_task_comments_add` | taskService.getTaskDetail/addTaskComment; `/tasks/:id`, `/comments` | listTaskCommentsPage; bounded JSON tool adapter; add uses createTaskCommentSchema |
 | `tw_task_dependencies_list`, `tw_task_dependencies_add`, `tw_task_dependencies_remove` | taskService; `/tasks/:id`, `/dependencies[/:depId]` | listTaskDependenciesPage; bounded JSON tool adapter; add uses createTaskDependencySchema; removal includes parent id |
 | `tw_documents_list`, `tw_documents_get` | documentService; `/documents`, `/documents/:id` | Existing listDocumentsSchema; only authorized metadata and Markdown content; no attachment payloads |
@@ -144,7 +145,7 @@ credentials. Preserve actor-attributed activity without duplicate mutation logs.
 
 Negative tests cover unknown tools, malformed arguments, spoofed identity,
 missing/revoked/restricted keys, guessed ids, cross-project/personal reads and
-links, stale updates, blocked status, competing claims, read-only writes, large
+links, stale updates, execution conflicts, competing claims, read-only writes, large
 payloads, cancellation, deadlines, shutdown and no cross-caller result leakage.
 Keep existing Registry commands/routes under regression. Resources, prompts,
 subscriptions, attachments, daemon/registry/account/release controls and dedicated

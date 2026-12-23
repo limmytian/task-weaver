@@ -57,6 +57,7 @@ type TaskStatus = "todo" | "in_progress" | "in_review" | "done" | "cancelled";
 type GroupBy = "status" | "priority" | "assignee";
 
 interface BoardTask {
+  version?: number;
   id: string;
   title: string;
   description: string | null;
@@ -162,7 +163,8 @@ export function KanbanBoard({
   const managesOwnSheet = !externalOnTaskClick;
 
   const updateStatus = trpc.task.updateStatus.useMutation({
-    onError: () => toast.error("Failed to update task status"),
+    onSuccess: result => { if (result.warnings.length) toast.warning(result.warnings[0]!.next); },
+    onError: error => toast.error(error.message),
     onSettled: () => {
       utils.task.board.invalidate({ projectId });
       utils.task.boardPage.invalidate({ projectId });
@@ -211,7 +213,7 @@ export function KanbanBoard({
     if (!task || task.status === "cancelled") return;
 
     if (groupBy === "status" && task.status !== targetColumn) {
-      updateStatus.mutate({ id: taskId, status: targetColumn as TaskStatus });
+      updateStatus.mutate({ id: taskId, status: targetColumn as TaskStatus, expectedVersion: task.version });
     }
   };
 

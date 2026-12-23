@@ -373,7 +373,7 @@ export default function RequirementDetailPage({
                     onValueChange={(value) =>
                       updateReq.mutate({
                         id: reqId,
-                        data: { status: value as typeof requirement.status },
+                        data: { status: value as typeof requirement.status, expectedStatus: requirement.status },
                       })
                     }
                     disabled={isCancelled || updateReq.isPending}

@@ -301,6 +301,7 @@ tasks.patch("/tasks/:id/status", async (c) => {
         runId: parsed.data.runId,
         daemonId: parsed.data.daemonId,
       },
+      parsed.data.expectedVersion,
     );
     return c.json(task);
   } catch (err) {

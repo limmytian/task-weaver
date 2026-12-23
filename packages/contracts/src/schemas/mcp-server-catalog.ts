@@ -5,7 +5,7 @@ import { mcpRetrievalScopeSchema, mcpPackageFilesSchema, mcpPackageReadSchema, m
 import { z } from "zod";
 import { resolveSkillCapabilitiesSchema, runSkillCapabilitySchema } from "./capabilities";
 import { mcpMemorySearchSchema, mcpMemoryGetSchema, mcpMemoryRecordSchema, mcpMemoryUpdateSchema, mcpMemoryForgetSchema, mcpMemoryPreviewSchema } from "./mcp-memory";
-import { listProjectsSchema } from "./projects";
+import { projectStatusSchema, listProjectsSchema } from "./projects";
 import { createRequirementSchema, updateRequirementSchema, listRequirementsSchema, createRequirementDependencySchema, linkDocumentToRequirementSchema } from "./requirements";
 import { createTaskSchema, createPersonalTaskSchema, updateTaskSchema, updateTaskStatusSchema, createTaskCommentSchema, createTaskDependencySchema } from "./tasks";
 import { createDocumentSchema, updateDocumentSchema, listDocumentsSchema, linkDocumentToTaskSchema } from "./documents";
@@ -41,11 +41,12 @@ export const mcpServerCatalog = [
   tool("tw_mcp_call", "Invoke a confirmed external tool with its exact schema hash; targetApprovalId is the registry target approval, approvalId is the optional facade approval. Never blindly retry a dispatched call.", mcpRegistryCallSchema),
   tool("tw_projects_discover", "Search bounded project directory metadata; does not grant project content access.", listProjectsSchema.omit({ view: true }).extend(page).strict()),
   tool("tw_projects_list", "List visible projects with compact pagination.", listProjectsSchema.extend(page).extend({ view: z.literal("summary").default("summary") }).strict()),
+  tool("tw_projects_status", "Archive or restore a managed project. Archiving stops new work and preserves child progress and evidence.", z.object({ id, status: projectStatusSchema, expectedStatus: projectStatusSchema.optional() }).strict()),
   tool("tw_projects_get", "Read one authorized project by id.", byId),
   tool("tw_requirements_list", "List requirements in an authorized project.", listRequirementsSchema.extend(page).extend({ view: z.literal("summary").default("summary") }).strict()),
   tool("tw_requirements_get", "Read one requirement without loading its task history.", byId),
   tool("tw_requirements_create", "Create a requirement; does not execute or integrate work.", createRequirementSchema.omit({ workflow: true, workflowPreset: true, branchName: true }).strict()),
-  tool("tw_requirements_update", "Update a requirement using existing workflow guards.", z.object({ id, patch: updateRequirementSchema.omit({ workflow: true, workflowPreset: true, leaseGeneration: true, daemonId: true, branchName: true }).strict() }).strict()),
+  tool("tw_requirements_update", "Edit requirement progress without recording delivery, acceptance or integration.", z.object({ id, patch: updateRequirementSchema.omit({ workflow: true, workflowPreset: true, leaseGeneration: true, daemonId: true, branchName: true }).strict() }).strict()),
   tool("tw_requirement_dependencies_list", "List a requirement's upstream dependency links.", byId.extend(page).strict()),
   tool("tw_requirement_dependencies_add", "Add a same-project requirement dependency.", createRequirementDependencySchema.extend({ id }).strict()),
   tool("tw_requirement_dependencies_remove", "Remove a dependency belonging to the supplied requirement.", z.object({ id, dependencyId: id }).strict()),
@@ -53,7 +54,7 @@ export const mcpServerCatalog = [
   tool("tw_tasks_get", "Read one task without loading comments and history.", byId),
   tool("tw_tasks_create", "Create a project task under a requirement or a personal task.", taskCreate),
   tool("tw_tasks_update", "Update task fields; supply expectedVersion to detect concurrent changes.", z.object({ id, patch: updateTaskSchema.omit({ requestedProvider: true, requestedModel: true, branchName: true }).strict() }).strict()),
-  tool("tw_tasks_status", "Change task status with dependency and workflow guards; cannot force completion.", updateTaskStatusSchema.omit({ force: true, leaseGeneration: true, daemonId: true }).extend({ id }).strict()),
+  tool("tw_tasks_status", "Correct progress. Unfinished dependencies produce warnings and still block worker acquisition.", updateTaskStatusSchema.omit({ force: true, leaseGeneration: true, daemonId: true }).extend({ id }).strict()),
   tool("tw_task_comments_list", "Read a bounded page of task comments.", byId.extend(page).strict()),
   tool("tw_task_comments_add", "Append a comment attributed to the verified owner.", createTaskCommentSchema.extend({ id }).strict()),
   tool("tw_task_dependencies_list", "Read a bounded page of upstream task dependency links.", byId.extend(page).strict()),

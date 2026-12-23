@@ -1,8 +1,10 @@
+import { guardProgress } from "./progress";
+import { ProgressConflictError } from "@task-weaver/contracts";
 import { captureDeliveryBaseline } from "./trusted-forge";
 import { verifyEvidenceRegistration } from "./evidence-proof";
 import { evidenceAttachmentMetadata } from "./evidence-metadata";
 import { executionControls, executionSynchronizations } from "@task-weaver/db";
-import { evidenceLimits, RequirementCompletionError } from "@task-weaver/contracts";
+import { evidenceLimits } from "@task-weaver/contracts";
 import type { RetrievalPredicates } from "./retrieval-predicates";
 import type { SQL } from "drizzle-orm";
 import { eq, ne, and, sql, inArray } from "drizzle-orm";
@@ -37,7 +39,6 @@ import type {
 import { emitDurable } from "./durable-events";
 import { assertRequirementLease } from "./claims";
 import {
-  assertRequirementStatusTransition,
   requirementStatePolicy,
 } from "./daemon-state-machine";
 import { ConflictError, NotFoundError, ValidationError } from "@task-weaver/contracts";
@@ -615,24 +616,19 @@ export async function updateRequirement(
   input: UpdateRequirementInput,
   actor: Actor,
 ) {
-  const existing = await getRequirementOrThrow(db, id);
-  const { leaseGeneration, daemonId, runId, workflow, workflowPreset, reason, ...fields } = input;
-
-  if ((input.status && !["draft", "approved", "in_progress", "cancelled", "archived"].includes(input.status)) || leaseGeneration !== undefined || daemonId !== undefined) {
+  const [existing] = await db.select().from(requirements).where(eq(requirements.id, id)).for("update");
+  if (!existing) throw new NotFoundError("Requirement not found");
+  const { expectedStatus, leaseGeneration, daemonId, runId, workflow, workflowPreset, reason, ...fields } = input;
+  if (expectedStatus && existing.status !== expectedStatus) throw new ProgressConflictError("progress_changed", existing.planRevision);
+  if (input.status === existing.status && !workflow && !workflowPreset && Object.keys(fields).length === 1)
+    return { ...existing, changed: false };
+  if (existing.status === "cancelled") throw new ProgressConflictError("cancelled_terminal");
+  if (input.status || leaseGeneration !== undefined || daemonId !== undefined)
     await assertRequirementLease(db, id, actor, { leaseGeneration, daemonId, runId });
-  }
-
-  if (existing.status === "cancelled") {
-    throw new ValidationError("Cannot update a cancelled requirement");
-  }
-  if (input.status) {
-    assertRequirementStatusTransition(existing.status, input.status);
-    if (existing.workflow && ["in_review", "ready_to_merge", "done"].includes(input.status)) {
-      const state = existing.workflowState ?? {};
-      if (state.delivery !== "complete" && state.delivery !== "skipped") throw new RequirementCompletionError("requirement_workflow_incomplete");
-      if (["ready_to_merge", "done"].includes(input.status) && state.acceptance !== "complete" && state.acceptance !== "skipped") throw new RequirementCompletionError("requirement_workflow_incomplete");
-      if (input.status === "done" && state.integration !== "complete" && state.integration !== "skipped") throw new RequirementCompletionError("requirement_workflow_incomplete");
-    }
+  if (input.status && input.status !== existing.status) {
+    await guardProgress(db, { requirementId: id }, actor, input.status, existing.planRevision);
+    // Progress is independent of evidence. Fence decisions prepared against the old stage.
+    if (!workflow && !workflowPreset) Object.assign(fields, { workflowStateRevision: existing.workflowStateRevision + 1 });
   }
   let workflowChanges: Record<string, unknown> = {};
   if (workflow || workflowPreset) {
@@ -649,29 +645,6 @@ export async function updateRequirement(
       workflowStateRevision: existing.workflowStateRevision + 1,
     };
   }
-  if (input.status && ["in_review", "ready_to_merge", "done"].includes(input.status) && existing.evidenceNeedsReview) throw new ValidationError("Changed execution inputs require explicit evidence revalidation");
-  if (input.status === "done") {
-    if (existing.workflow) {
-      const state = existing.workflowState ?? {};
-      if (state.delivery !== "complete" && state.delivery !== "skipped"
-        || state.acceptance !== "complete" && state.acceptance !== "skipped"
-        || state.integration !== "complete" && state.integration !== "skipped") {
-        throw new RequirementCompletionError("requirement_workflow_incomplete");
-      }
-    } else {
-      const repositoryLinks = await db
-        .select({ deliveryStatus: requirementRepositories.deliveryStatus })
-        .from(requirementRepositories)
-        .where(eq(requirementRepositories.requirementId, id));
-      const incomplete = repositoryLinks.filter(
-        (link) => link.deliveryStatus !== "merged" && link.deliveryStatus !== "unchanged",
-      );
-      if (incomplete.length > 0) {
-        throw new RequirementCompletionError("requirement_repository_delivery_incomplete");
-      }
-    }
-  }
-
   const [updated] = await db
     .update(requirements)
     .set({ ...fields, ...workflowChanges, updatedAt: new Date() })
@@ -703,7 +676,7 @@ export async function updateRequirement(
 
   await emitDurable(db, { type: "requirement_updated", projectId: updated!.projectId, requirementId: id });
 
-  return updated!;
+  return { ...updated!, changed: true };
 }
 
 export async function deleteRequirement(
@@ -711,30 +684,9 @@ export async function deleteRequirement(
   id: string,
   actor: Actor,
 ) {
-  const existing = await getRequirementOrThrow(db, id);
-  assertRequirementStatusTransition(existing.status, "cancelled");
-
-  const [updated] = await db
-    .update(requirements)
-    .set({ status: "cancelled", updatedAt: new Date() })
-    .where(eq(requirements.id, id))
-    .returning();
-
-  await db.insert(activityLog).values({
-    entityType: "requirement",
-    entityId: id,
-    action: "cancelled",
-    actorId: actor.id,
-    actorType: actor.type,
-  });
-
-  await db
-    .delete(requirementClaims)
-    .where(eq(requirementClaims.requirementId, id));
-
-  await emitDurable(db, { type: "requirement_deleted", projectId: updated!.projectId, requirementId: id });
-
-  return updated!;
+  const result = await updateRequirement(db, id, { status: "cancelled" }, actor);
+  if (result.changed) await emitDurable(db, { type: "requirement_deleted", projectId: result.projectId, requirementId: id });
+  return result;
 }
 
 export async function batchCreateRequirements(

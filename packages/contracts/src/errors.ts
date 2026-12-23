@@ -31,6 +31,17 @@ export class ConflictError extends Error {
     this.currentVersion = currentVersion;
   }
 }
+export class ProgressConflictError extends ConflictError {
+  constructor(public readonly code: "execution_pending" | "progress_changed" | "cancelled_terminal" | "worker_fence_required", version = 0) {
+    super({
+      execution_pending: "Execution is active or unresolved. Wait for completion or inspect and resolve it in Workers.",
+      progress_changed: "Progress changed. Reload the item and retry with the current version.",
+      cancelled_terminal: "Cancelled items cannot be reopened. Create a new item instead.",
+      worker_fence_required: "This execution credential cannot correct its own attempt. Use the worker result or recovery controls.",
+    }[code], version);
+  }
+}
+
 /** Transport adapters must keep internal credential failure details out of public messages. */
 export class AuthenticationError extends Error {
   readonly code: AuthenticationErrorCode;

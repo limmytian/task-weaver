@@ -37,8 +37,8 @@ test("MCP transports use live scoped authority and preserve collaboration guards
   process.env.SKILL_PACKAGE_STORAGE_DIR = packageDirectory;
   t.after(async () => { if (previousStorage === undefined) delete process.env.SKILL_PACKAGE_STORAGE_DIR; else process.env.SKILL_PACKAGE_STORAGE_DIR = previousStorage; await rm(packageDirectory, { recursive: true, force: true }); });
   const f = await resourcePostgresFixture(db, databaseUrl!);
-  const issue = (who: typeof f.owner, permissions: Array<"resource.read" | "resource.write">) => f.identity.issueKey(who.headers, who.context.actor.id, { name: "MCP fixture", expiresAt: null, grants: [{ scope: "project", projectId: f.project.id, permissions }] });
-  const key = await issue(f.owner, ["resource.read", "resource.write"]);
+  const issue = (who: typeof f.owner, permissions: Array<"resource.read" | "resource.write" | "project.manage">) => f.identity.issueKey(who.headers, who.context.actor.id, { name: "MCP fixture", expiresAt: null, grants: [{ scope: "project", projectId: f.project.id, permissions }] });
+  const key = await issue(f.owner, ["resource.read", "resource.write", "project.manage"]);
   const readKey = await issue(f.owner, ["resource.read"]);
   const expiredKey = await issue(f.owner, ["resource.read"]);
   await db.update(apiKeys).set({ createdAt: new Date(Date.now() - 60_000), expiresAt: new Date(Date.now() - 1000) }).where(eq(apiKeys.id, expiredKey.id));
@@ -88,7 +88,12 @@ test("MCP transports use live scoped authority and preserve collaboration guards
   const collaboration = await success("tw_tasks_context", { id: task.id, sections: ["comments", "notes", "claim"] });
   assert.equal(collaboration.sections.comments.items[0].authorType, "human");
   assert.equal(collaboration.sections.notes.items[0].content, "Bounded collaboration note");
-  assert.equal((await call("tw_tasks_status", { id: task.id, status: "done" })).error?.code, "dependency_conflict");
+  const corrected = await success("tw_tasks_status", { id: task.id, status: "done", expectedVersion: update.version });
+  assert.equal(corrected.warnings[0].code, "unfinished_dependencies");
+  assert.equal((await success("tw_tasks_status", { id: task.id, status: "done" })).changed, false);
+  assert.equal((await call("tw_tasks_status", { id: task.id, status: "todo", expectedVersion: update.version })).error?.code, "progress_changed");
+  assert.equal((await call("tw_tasks_status", { id: task.id, status: "todo" }, agentKey.rawKey)).data.status, "todo");
+  assert.equal((await call("tw_projects_status", { id: f.project.id, status: "archived" }, readKey.rawKey)).ok, false);
   await success("tw_task_dependencies_remove", { id: task.id, dependencyId: dep.id });
   const upstream = await success("tw_requirements_create", { projectId: f.project.id, title: "Upstream" });
   const reqDep = await success("tw_requirement_dependencies_add", { id: requirement.id, dependsOnRequirementId: upstream.id });
@@ -292,7 +297,7 @@ test("MCP transports use live scoped authority and preserve collaboration guards
       assert.equal(retired.status, 400);
     }
   }
-  assert.equal((await call("tw_tasks_status", { id: firstApply.refs.tasks[1].id, status: "in_progress" })).ok, false);
+  assert.equal((await call("tw_tasks_status", { id: firstApply.refs.tasks[1].id, status: "in_progress" })).ok, true);
   const context = await success("tw_requirements_context", { id: plannedRequirement, sections: ["tasks", "slices", "documents", "dependencies"], limit: 1, maxBytes: 2048 });
   assert(Buffer.byteLength(JSON.stringify(context), "utf8") <= 2048);
   assert(context.meta.truncatedSections.length + context.meta.omittedSections.length > 0);
@@ -322,9 +327,30 @@ test("MCP transports use live scoped authority and preserve collaboration guards
   const writeLocal = new Client({ name: "real-stdio-planning", version: "1" });
   await writeLocal.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../../cli/src/index.ts", import.meta.url)), "mcp", "serve"], env: { ...env, TW_CONFIG_DIR: directory, TW_API_URL: `http://${host}`, TW_API_KEY: key.rawKey }, stderr: "pipe" }));
   t.after(() => writeLocal.close());
+  const agentHttp = new Client({ name: "progress-agent-http", version: "1" });
+  await agentHttp.connect(new StreamableHTTPClientTransport(new URL(`http://${host}/api/v1/mcp-server`), { requestInit: { headers: headers(agentKey.rawKey) } }));
+  t.after(() => agentHttp.close());
+  const agentLocal = new Client({ name: "progress-agent-stdio", version: "1" });
+  await agentLocal.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../../cli/src/index.ts", import.meta.url)), "mcp", "serve"], env: { ...env, TW_CONFIG_DIR: directory, TW_API_URL: `http://${host}`, TW_API_KEY: agentKey.rawKey }, stderr: "pipe" }));
+  t.after(() => agentLocal.close());
+  for (const [participant, status] of [[agentHttp, "done"], [agentLocal, "todo"]] as const) {
+    assert.equal((await participant.listTools()).tools.some(tool => tool.name === "tw_projects_status"), false);
+    const edited = await participant.callTool({ name: "tw_tasks_status", arguments: { id: task.id, status } });
+    assert.equal((edited.structuredContent as any)?.data?.status, status, JSON.stringify(edited));
+    assert.equal((await success("tw_tasks_get", { id: task.id })).status, status);
+  }
   for (const [transportName, client] of [["HTTP", remote], ["stdio", writeLocal]] as const) {
     const input = { projectId: f.project.id, requirements: [{ key: "transport", title: `${transportName} planning`, status: "approved", tasks: [{ key: "transport-task", title: "Transport task" }] }] };
     const invoke = async (name: string, arguments_: Record<string, unknown>) => { const result = await client.callTool({ name, arguments: arguments_ }); assert.notEqual(result.isError, true, JSON.stringify(result)); return (result.structuredContent as any).data; };
+    const otherClient = client === remote ? writeLocal : remote;
+    const archived = await invoke("tw_projects_status", { id: f.project.id, status: "archived", expectedStatus: "active" });
+    assert.equal(archived.status, "archived");
+    const restore = await otherClient.callTool({ name: "tw_projects_status", arguments: { id: f.project.id, status: "active", expectedStatus: "archived" } });
+    assert.equal((restore.structuredContent as any)?.data?.status, "active", JSON.stringify(restore));
+    assert.equal((await invoke("tw_requirements_update", { id: requirement.id, patch: { status: "done" } })).status, "done");
+    assert.equal((await invoke("tw_requirements_update", { id: requirement.id, patch: { status: "in_progress" } })).status, "in_progress");
+    assert.equal((await invoke("tw_tasks_status", { id: task.id, status: "done" })).status, "done");
+    assert.equal((await invoke("tw_tasks_status", { id: task.id, status: "todo" })).status, "todo");
     assert.deepEqual((await invoke("tw_skill_packages_resolve", { packageId: resolvedPackage.id, version: "2.0" })).nodes, resolved.nodes);
     assert.equal((await invoke("tw_context_get", { id: skill.id, expectedVersion: skill.version })).version, skill.version);
     assert.equal((await client.callTool({ name: "tw_context_get", arguments: { id: skill.id, expectedVersion: skill.version + 1 } })).isError, true);

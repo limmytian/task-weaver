@@ -13,7 +13,7 @@ const structuralOperations = new Set([
 
 export function isExecutionPlanChange(operation: string, fields: Record<string, unknown> = {}, previous: Record<string, unknown> = {}) {
   if (structuralOperations.has(operation)) return true;
-  if (operation === 'updateTaskStatus') return ['todo', 'cancelled'].includes(String(fields.status));
+  if (operation === 'updateTaskStatus') return previous.status !== fields.status && (previous.status === 'done' || ['todo', 'cancelled'].includes(String(fields.status)));
   if (operation === 'updateRequirement' && fields.status !== undefined && fields.status !== previous.status
     && ['draft', 'approved', 'in_progress', 'cancelled', 'archived'].includes(String(fields.status))) return true;
   if (operation === 'updateExecutionSlice' && ['todo', 'cancelled'].includes(String(fields.status)) && previous.status !== fields.status) return true;

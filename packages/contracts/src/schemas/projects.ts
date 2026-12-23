@@ -15,6 +15,7 @@ export const executorFallbackPolicySchema = z.object({
 });
 
 export const updateProjectSchema = z.object({
+  expectedStatus: projectStatusSchema.optional(),
   name: z.string().min(1).max(255).optional(),
   description: z.string().optional(),
   status: projectStatusSchema.optional(),

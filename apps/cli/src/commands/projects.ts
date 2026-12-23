@@ -1,7 +1,7 @@
 import { Command } from 'commander'
 import * as readline from 'readline/promises'
 import { readFileSync } from 'node:fs'
-import { requirementWorkflowSchema, workflowFromPreset, workflowPresetSchema } from '@task-weaver/contracts'
+import { projectStatusSchema, requirementWorkflowSchema, workflowFromPreset, workflowPresetSchema } from '@task-weaver/contracts'
 import { get, post, patch } from '../client.js'
 import {
   type GraphData,
@@ -190,6 +190,8 @@ export function registerProjects(program: Command): void {
   project
     .command('update <id>')
     .description('update a project')
+    .option('--status <status>', 'active (restore) or archived (stop new work and retain history)')
+    .option('--expected-status <status>', 'only change the observed project status')
     .option('--name <name>', 'new name')
     .option('--description <desc>', 'new description')
     .option('--default-workflow <preset>', 'default requirement workflow preset')
@@ -198,6 +200,8 @@ export function registerProjects(program: Command): void {
     .option('--json', 'output raw JSON')
     .action(async (id, opts) => {
       const body: Record<string, unknown> = {}
+      if (opts.status) body.status = projectStatusSchema.parse(opts.status)
+      if (opts.expectedStatus) body.expectedStatus = projectStatusSchema.parse(opts.expectedStatus)
       if (opts.name) body.name = opts.name
       if (opts.description) body.description = opts.description
       if ([opts.defaultWorkflow, opts.defaultWorkflowFile, opts.clearDefaultWorkflow].filter(Boolean).length > 1) {
@@ -213,13 +217,13 @@ export function registerProjects(program: Command): void {
 
   project
     .command('delete <id>')
-    .description('archive (delete) a project')
+    .description('archive a project (restore with project update --status active)')
     .option('--force', 'skip confirmation prompt')
     .option('--json', 'output raw JSON')
     .action(async (id, opts) => {
       if (!opts.force) {
         const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-        const answer = await rl.question(`Archive project ${id}? This action cannot be undone. [y/N] `)
+        const answer = await rl.question(`Archive project ${id}? New work will stop. Tasks and evidence are retained. [y/N] `)
         rl.close()
         if (answer.trim().toLowerCase() !== 'y') {
           console.log('Aborted.')
