@@ -1,5 +1,5 @@
 import { dayPlans } from "./thin-workers";
-import type { Execution } from "@task-weaver/contracts";
+import type { Execution } from "./execution";
 import { boolean, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import {
   actorTypeEnum,

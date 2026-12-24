@@ -21,7 +21,6 @@
     "prepublishOnly": "node -e \"throw new Error('Publish the verified CE release tarball, not the workspace package')\""
   },
   "dependencies": {
-    "@task-weaver/contracts": "workspace:^",
     "drizzle-orm": "^0.45.3",
     "postgres": "^3.4.0"
   },

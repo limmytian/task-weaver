@@ -1,4 +1,4 @@
-import type { Execution } from "@task-weaver/contracts";
+import type { Execution } from "./execution";
 import {
   boolean,
   index,

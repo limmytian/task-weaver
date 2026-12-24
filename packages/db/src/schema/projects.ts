@@ -1,11 +1,11 @@
-import type { Execution } from "@task-weaver/contracts";
+import type { Execution } from "./execution";
 import { jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 
 export const projects = pgTable("projects", {
   id: uuid("id").primaryKey().defaultRandom(),
   name: text("name").notNull(),
   description: text("description"),
-    execution: jsonb("execution").$type<Execution>(),
+  execution: jsonb("execution").$type<Execution>(),
   status: text("status", { enum: ["active", "archived"] })
     .default("active")
     .notNull(),
