@@ -21,17 +21,17 @@ const lockBytes = readFileSync(resolve(manifest));
 const lock = JSON.parse(lockBytes);
 assert.equal(lock.busyboxBuildInputs?.configuration, "original-alpine", "Reviewed BusyBox source plan is required");
 assert.deepEqual(lock.busyboxBuildInputs.staticLibraries, ["alpine-utmps", "alpine-skalibs"]);
-assert.equal(lock.busyboxBuildInputs.patch, "alpine-busybox/patches/wget-CVE-2025-60876.patch");
-for (const [id, commit] of [["alpine-busybox", "1e823a60eb85606954b3a5af5f8e5bbd1ea680cf"],
+assert.equal(lock.busyboxBuildInputs.patch, "alpine-busybox/recipe/0044-wget-control-chars-or-spaces-in-url.patch");
+for (const [id, commit] of [["alpine-busybox", "f6af83adcb64af9bf1f0cdb7f6955f17775e38d1"],
   ["alpine-utmps", "b8ca1510561d9fa9594fd4e3b5223d7749e6da0a"], ["alpine-skalibs", "b9c5072464571b09666b65869410ee3d40d2ebb2"]]) {
   assert.ok(lock.components.some((item) => item.id === id && item.commit === commit), `Unexpected ${id} source commit`);
 }
-for (const [path, sha256] of [["alpine-busybox/recipe/APKBUILD", "fb2323ac3121c6cd1122c42cabbd19ec28a29a1cf434a4c0759792c63a1c63a8"],
+for (const [path, sha256] of [["alpine-busybox/recipe/APKBUILD", "8d048d808949ed6258db11bb6e8778a8dbff6e453578d7d5dc7eaaa3b57dd85a"],
   ["alpine-utmps/recipe/APKBUILD", "daa2faf7b07cc8e9d8cf3f5f4adf265d99951fb7082c50f6f46c8c0d667958aa"],
   ["alpine-skalibs/recipe/APKBUILD", "a500ea39717caebfdffb608d24cb25f0d26082ed918c1e21ab0d57341bcd6aba"],
   ["alpine-busybox/recipe/busyboxconfig", "65b29f6085cd79ab5f032d7e4299534a86c3efad240e78c16186a19bf847fcca"],
   ["alpine-busybox/source/busybox-1.37.0.tar.bz2", "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4"],
-  [lock.busyboxBuildInputs.patch, "0506f13375c2425d2ff46a453616a9cb88de1a0c6878d26cd5fdc8ae9ebea51f"]]) {
+  [lock.busyboxBuildInputs.patch, "c56756143146da02eb576df3edc6910501761266748cc01a56acbcd912bcb301"]]) {
   assert.ok(lock.files.some((item) => item.path === path && item.sha256 === sha256), `Unexpected locked input: ${path}`);
 }
 const selected = lock.files.filter((file) => ["alpine-busybox", "alpine-utmps", "alpine-skalibs"].includes(file.component));
@@ -46,7 +46,7 @@ const recipe = readFileSync(pathFor("alpine-busybox/recipe/APKBUILD"), "utf8");
 const sourceBlock = recipe.match(/^source="([\s\S]*?)"/m)?.[1];
 assert.ok(sourceBlock, "BusyBox recipe source list is missing");
 const patches = sourceBlock.split(/\s+/).filter((item) => item.endsWith(".patch"));
-assert.ok(patches.length > 40 && new Set(patches).size === patches.length);
+assert.ok(patches.length === 49 && patches.includes("0044-wget-control-chars-or-spaces-in-url.patch") && new Set(patches).size === patches.length);
 const recipeChecksums = alpineRemoteSources(recipe).checksums;
 for (const patch of patches) {
   safePath(patch);
@@ -74,14 +74,13 @@ try {
   mkdirSync(join(context, "patches"));
   copyLocked("alpine-busybox/source/busybox-1.37.0.tar.bz2", join(context, "busybox.tar.bz2"));
   copyLocked("alpine-busybox/recipe/busyboxconfig", join(context, "busyboxconfig"));
-  copyLocked(lock.busyboxBuildInputs.patch, join(context, "security.patch"));
   for (const patch of patches) copyLocked(`alpine-busybox/recipe/${patch}`, join(context, "patches", patch));
   writeFileSync(join(context, "patch-list"), `${patches.join("\n")}\n`);
   writeFileSync(join(context, "Dockerfile"), `FROM alpine:3.23@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63\n` +
     `RUN apk add --no-cache build-base=0.5-r3 linux-headers=6.16.12-r0 utmps-dev=0.1.3.1-r0 utmps-static=0.1.3.1-r0 skalibs-static=2.14.4.0-r0 pkgconf && apk info -e gcc=15.2.0-r2 && apk info -e binutils=2.45.1-r0\n` +
     `RUN echo '${expectedLibraries[0]}  /usr/lib/libutmps.a' | sha256sum -c - && echo '${expectedLibraries[1]}  /usr/lib/libskarnet.a' | sha256sum -c -\n` +
     `ENV SOURCE_DATE_EPOCH=1767225600\nWORKDIR /work\nCOPY . /work/\n` +
-    `RUN tar -xf busybox.tar.bz2 && cd busybox-1.37.0 && while IFS= read -r p; do patch -p1 < "/work/patches/$p" || exit 1; done < /work/patch-list && patch -p1 < /work/security.patch && cp /work/busyboxconfig .config && make oldconfig </dev/null && make -j4 CONFIG_EXTRA_CFLAGS="$(pkg-config --cflags --static libutmps)" CONFIG_EXTRA_LDLIBS="-Wl,--push-state,-Bstatic $(pkg-config --libs --static libutmps) -Wl,--pop-state" && ./busybox wget --help >/dev/null 2>&1\n`);
+    `RUN tar -xf busybox.tar.bz2 && cd busybox-1.37.0 && while IFS= read -r p; do patch -p1 < "/work/patches/$p" || exit 1; done < /work/patch-list && cp /work/busyboxconfig .config && make oldconfig </dev/null && make -j4 CONFIG_EXTRA_CFLAGS="$(pkg-config --cflags --static libutmps)" CONFIG_EXTRA_LDLIBS="-Wl,--push-state,-Bstatic $(pkg-config --libs --static libutmps) -Wl,--pop-state" && ./busybox wget --help >/dev/null 2>&1\n`);
   execFileSync("docker", ["build", "--no-cache", "--platform", platform, "--tag", image, context], { stdio: "inherit" });
   const imageId = execFileSync("docker", ["image", "inspect", image, "--format", "{{.Id}}"], { encoding: "utf8" }).trim();
   assert.match(imageId, /^sha256:[a-f0-9]{64}$/);

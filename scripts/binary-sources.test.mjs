@@ -234,7 +234,7 @@ test("BusyBox builds reject missing source provenance before invoking Docker", (
     assert.match(result.stderr, /Reviewed BusyBox source plan is required/);
     assert.doesNotMatch(result.stderr, /docker/);
     writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, busyboxBuildInputs: { configuration: "original-alpine",
-      staticLibraries: ["alpine-utmps", "alpine-skalibs"], patch: "alpine-busybox/patches/wget-CVE-2025-60876.patch" },
+      staticLibraries: ["alpine-utmps", "alpine-skalibs"], patch: "alpine-busybox/recipe/0044-wget-control-chars-or-spaces-in-url.patch" },
       components: [{ id: "alpine-busybox", commit: "changed" }], files: [] }));
     const changed = spawnSync(process.execPath, [resolve("scripts/build-reviewed-busybox.mjs"), manifest, "linux/arm64"], { cwd: directory, encoding: "utf8", timeout: 5000 });
     assert.notEqual(changed.status, 0);
@@ -279,7 +279,7 @@ test("modified BusyBox evidence binds source, build, image and layers", () => {
     mkdirSync(join(directory, "scripts"), { recursive: true });
     copyFileSync(resolve("scripts/build-reviewed-busybox.mjs"), join(directory, "scripts/build-reviewed-busybox.mjs"));
     const image = { imageId: `sha256:${"a".repeat(64)}`, platform: "linux/arm64" };
-    const lockBytes = Buffer.from(JSON.stringify({ busyboxBuildInputs: { configuration: "original-alpine", patch: "alpine-busybox/patches/wget-CVE-2025-60876.patch", staticLibraries: ["alpine-utmps", "alpine-skalibs"] } }));
+    const lockBytes = Buffer.from(JSON.stringify({ busyboxBuildInputs: { configuration: "original-alpine", patch: "alpine-busybox/recipe/0044-wget-control-chars-or-spaces-in-url.patch", staticLibraries: ["alpine-utmps", "alpine-skalibs"] } }));
     const lock = JSON.parse(lockBytes);
     const root = join(directory, "release-artifacts");
     const buildRoot = join(root, "busybox-build/arm64");
@@ -287,7 +287,7 @@ test("modified BusyBox evidence binds source, build, image and layers", () => {
     const layerRoot = join(root, "busybox-layers", image.imageId.slice(7));
     for (const path of [buildRoot, bindingRoot, layerRoot]) mkdirSync(path, { recursive: true });
     for (const [name, contents] of [["busybox", "binary"], ["Dockerfile", "recipe"], ["patch-list", "patches"]]) writeFileSync(join(buildRoot, name), contents);
-    const build = { platform: image.platform, sourceLockSha256: hash(lockBytes), patchCount: 44, sourceDateEpoch: 1767225600,
+    const build = { platform: image.platform, sourceLockSha256: hash(lockBytes), patchCount: 49, sourceDateEpoch: 1767225600,
       builderImageId: `sha256:${"c".repeat(64)}`, compilerInputs: [`${"d".repeat(64)}  /usr/bin/gcc`, `${"e".repeat(64)}  /usr/bin/ld`, `${"f".repeat(64)}  /lib/apk/db/installed`],
       staticLibrarySha256: ["a3505c4a591ffe7433c524676f36c34c2c5a09214919c342e134bf3a394a7b17", "d5ebd65ca3d2902e78b3fd87ae90c6bc51fa1ad865a11c52232b2d03617a6c5a"],
       binarySha256: hash("binary"), dockerfileSha256: hash("recipe"), patchListSha256: hash("patches"),

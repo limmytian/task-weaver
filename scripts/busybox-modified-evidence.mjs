@@ -17,9 +17,9 @@ export function assertModifiedBusyboxEvidence(image, imageReport, lock, lockByte
   const layers = JSON.parse(layerBytes);
   const sourceLockSha256 = hash(lockBytes);
   assert.equal(lock.busyboxBuildInputs?.configuration, "original-alpine", "BusyBox build source inputs are missing");
-  assert.equal(lock.busyboxBuildInputs.patch, "alpine-busybox/patches/wget-CVE-2025-60876.patch");
+  assert.equal(lock.busyboxBuildInputs.patch, "alpine-busybox/recipe/0044-wget-control-chars-or-spaces-in-url.patch");
   assert.deepEqual(lock.busyboxBuildInputs.staticLibraries, ["alpine-utmps", "alpine-skalibs"]);
-  assert.equal(build.patchCount, 44);
+  assert.equal(build.patchCount, 49);
   assert.equal(build.sourceDateEpoch, 1767225600);
   assert.match(build.builderImageId ?? "", /^sha256:[a-f0-9]{64}$/);
   assert.equal(build.compilerInputs?.length, 3);

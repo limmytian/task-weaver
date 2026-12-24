@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "noticeBundleSha256": "4fea2c187b10e9135d87c6f759d8a3f259751201ebf8230649addba3c27c66e8",
-  "nodeVersion": "24.22.3",
+  "noticeBundleSha256": "05863cb7c9d0dffb6551c0bcb9c2fb7254791b4bfffc2a9bbf26191630c934fc",
+  "nodeVersion": "24.24.0",
   "sharpLibvipsVersion": "1.3.4",
   "rustCommit": "75a75c3e0a67d3fa3d03982775f5bb0356e7b510",
   "distributionApproved": false

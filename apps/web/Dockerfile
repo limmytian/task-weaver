@@ -1,10 +1,10 @@
-FROM node:24.22.3-alpine3.23@sha256:3946fb783fdce8a2812136ea694bc95c698c4f4096f3fd18568dc27a8ac389dc AS patched-node
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS patched-node
 
 FROM node:24.21.0-alpine3.23@sha256:9ec4a2e289874ed0d722e1772ec2de45d2801541db8612f3638b26f128c69ac2 AS installer
 # Preserve the reviewed Alpine package baseline while updating the Node runtime.
 COPY --from=patched-node /usr/local/bin/node /usr/local/bin/node
 COPY --from=patched-node /usr/local/include/node /usr/local/include/node
-COPY THIRD_PARTY_LICENSES/Node-24.22.3-LICENSE.txt /usr/local/LICENSE
+COPY THIRD_PARTY_LICENSES/Node-24.24.0-LICENSE.txt /usr/local/LICENSE
 RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
 WORKDIR /app
 ENV npm_config_store_dir=/pnpm/store
@@ -20,10 +20,10 @@ FROM node:24.21.0-alpine3.23@sha256:9ec4a2e289874ed0d722e1772ec2de45d2801541db86
 # Preserve the reviewed Alpine package baseline while updating the Node runtime.
 COPY --from=patched-node /usr/local/bin/node /usr/local/bin/node
 COPY --from=patched-node /usr/local/include/node /usr/local/include/node
-COPY THIRD_PARTY_LICENSES/Node-24.22.3-LICENSE.txt /usr/local/LICENSE
+COPY THIRD_PARTY_LICENSES/Node-24.24.0-LICENSE.txt /usr/local/LICENSE
 USER root
 # Retain trust roots, then remove the OS package manager and its unused libraries.
-RUN apk add --no-cache ca-certificates-bundle musl=1.2.5-r24 musl-utils=1.2.5-r24 && apk del apk-tools
+RUN apk add --no-cache ca-certificates-bundle busybox=1.37.0-r34 busybox-binsh=1.37.0-r34 musl=1.2.5-r24 musl-utils=1.2.5-r24 && apk del apk-tools
 # Runtime does not install packages. Remove unused package managers and their dependencies.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v1.22.22 \
     && rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg /usr/local/bin/pnpm /usr/local/bin/pnpx

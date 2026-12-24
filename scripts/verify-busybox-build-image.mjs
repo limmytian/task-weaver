@@ -23,7 +23,7 @@ assert.equal(build.buildScriptSha256, hash(readFileSync(resolve("scripts/build-r
 assert.equal(build.dockerfileSha256, hash(readFileSync(join(buildDirectory, "Dockerfile"))), "Build recipe changed");
 assert.equal(build.patchListSha256, hash(readFileSync(join(buildDirectory, "patch-list"))), "Build patch order changed");
 assert.equal(build.binarySha256, hash(readFileSync(join(buildDirectory, "busybox"))), "Built BusyBox changed");
-assert.ok(lock.busyboxBuildInputs && build.patchCount === 44);
+assert.ok(lock.busyboxBuildInputs && build.patchCount === 49);
 for (const file of lock.files.filter((entry) => ["alpine-busybox", "alpine-utmps", "alpine-skalibs"].includes(entry.component))) {
   assertChecksums(file, resolve("release-artifacts/binary-sources", safePath(file.path)));
 }

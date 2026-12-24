@@ -10,7 +10,7 @@ if (!manifest) throw new Error("Usage: node scripts/prepare-busybox-build-source
 const lock = JSON.parse(readFileSync(resolve(manifest)));
 assert.equal(lock.schemaVersion, 1);
 assert.ok(Array.isArray(lock.files) && Array.isArray(lock.components));
-assert.ok(lock.components.some((item) => item.id === "alpine-busybox" && item.commit === "1e823a60eb85606954b3a5af5f8e5bbd1ea680cf"), "Unexpected BusyBox source baseline");
+assert.ok(lock.components.some((item) => item.id === "alpine-busybox" && item.commit === "f6af83adcb64af9bf1f0cdb7f6955f17775e38d1"), "Unexpected BusyBox source baseline");
 assert.ok(lock.files.some((item) => item.component === "alpine-busybox" && item.path.endsWith("/busyboxconfig") && item.sha256 === "65b29f6085cd79ab5f032d7e4299534a86c3efad240e78c16186a19bf847fcca"), "Unexpected BusyBox configuration");
 assert.ok(lock.files.some((item) => item.component === "alpine-busybox" && item.path.endsWith("/busybox-1.37.0.tar.bz2") && item.sha256 === "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4"), "Unexpected BusyBox source archive");
 for (const { origin, commit, version } of [
@@ -33,11 +33,10 @@ for (const { origin, commit, version } of [
   for (const entry of parsed.files) lock.files.push({ component, kind: "source", url: entry.url,
     path: `${component}/source/${safePath(entry.filename)}`, sha512: entry.sha512 });
 }
-const patchPath = "alpine-busybox/patches/wget-CVE-2025-60876.patch";
-assert.ok(!lock.files.some((file) => file.path === patchPath));
-lock.files.push({ component: "alpine-busybox", kind: "patch", path: patchPath,
-  url: "https://raw.githubusercontent.com/buildroot/buildroot/ffbffaea9f3fa08a5bdbad772441ee8e0e506401/package/busybox/0014-wget-dont-allow-control-characters-or-spaces-in-the-URL.patch",
-  sha256: "0506f13375c2425d2ff46a453616a9cb88de1a0c6878d26cd5fdc8ae9ebea51f" });
+const patchPath = "alpine-busybox/recipe/0044-wget-control-chars-or-spaces-in-url.patch";
+// Alpine now includes the wget fix in its ordered patch series.
+assert.ok(lock.files.some((file) => file.path === patchPath &&
+  file.sha256 === "c56756143146da02eb576df3edc6910501761266748cc01a56acbcd912bcb301"));
 lock.busyboxBuildInputs = { schemaVersion: 1, patch: patchPath, configuration: "original-alpine",
   staticLibraries: ["alpine-utmps", "alpine-skalibs"], distributionApproved: false,
   limitation: "Source acquisition plan only; no build provenance, output binding, notice review, or publication approval." };
