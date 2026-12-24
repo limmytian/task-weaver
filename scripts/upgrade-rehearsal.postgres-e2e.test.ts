@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { createApiApplication } from "../apps/api/src/application";
 const require = createRequire(new URL("../apps/api/package.json", import.meta.url));
-const { createDb, runMigrations, projects, requirements, tasks, documents, daemons, requirementClaims, workerAttempts, tiAgentRuns, tiAgentModelConfigs, tiAgentPolicies, authActors, projectMemberships, apiKeys, authSessions } = require("@task-weaver/db");
+const { createDb, runMigrations, projects, requirements, documents, daemons, requirementClaims, workerAttempts, tiAgentRuns, tiAgentModelConfigs, tiAgentPolicies, authActors, projectMemberships, apiKeys, authSessions } = require("@task-weaver/db");
 const { createAuthenticationRuntime, createResourceServices, inspectOwnershipMigration, applyOwnershipMigration, createTiExecutionService } = require("@task-weaver/core");
 const { eq, sql } = require("drizzle-orm");
 const { migrate } = require("drizzle-orm/postgres-js/migrator");
@@ -47,7 +47,8 @@ test("sanitized exact-0.3.2 upgrade and constrained recovery rehearsal", { skip:
   const [project] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.projects (name, created_by) VALUES ('Sanitized legacy A', 'tw-cli') RETURNING id`);
   const [other] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.projects (name, created_by) VALUES ('Sanitized legacy B', 'anonymous') RETURNING id`);
   const [requirement] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.requirements (project_id, title, status, lease_generation, created_by) VALUES (${project.id}, 'Recover lane', 'approved', 5, 'tw-cli') RETURNING id`);
-  const [task] = await db.insert(tasks).values({ projectId: project.id, requirementId: requirement.id, title: "Recover task", tags: ["capability:tw-v0.3.3-development"], createdBy: "apikey:synthetic" }).returning();
+  const [task] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.tasks (project_id, requirement_id, title, tags, created_by)
+    VALUES (${project.id}, ${requirement.id}, 'Recover task', ARRAY['capability:tw-v0.3.3-development'], 'apikey:synthetic') RETURNING id`);
   const [privateDoc] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.documents (title, content, personal_owner_id, personal_owner_type, created_by) VALUES ('Sanitized private note', 'Synthetic fixture only', 'apikey:synthetic', 'agent', 'apikey:synthetic') RETURNING id`);
   const [unknownDoc] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.documents (title, content, created_by) VALUES ('Unmapped note', 'Synthetic fixture only', 'anonymous') RETURNING id`);
   const [active] = await db.execute<{ id: string }>(sql`INSERT INTO task_weaver.daemons (name, actor_id, actor_type, status, active_task_ids, capabilities, last_heartbeat_at) VALUES ('Old active fixture', 'tw-cli', 'agent', 'busy', ARRAY[${task.id}]::uuid[], ARRAY['codex'], now()) RETURNING id`);
